@@ -209,7 +209,6 @@ const runtimes = [
 
 describe.each(runtimes)("$name process lifetime", ({ name, command, available }) => {
 	// #10748: verify both prompt cancellation and, on Node, prompt process exit with a real worker.
-	// Bun 1.4.0's pending terminate() keeps the process alive even after unref(), independently of codemode.
 	it.skipIf(!available).each(["abort", "timeout", "close"] as const)(
 		name === "Node" ? "exits promptly after %s with a real worker" : "settles %s promptly with a real worker",
 		async (how) => {
