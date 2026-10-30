@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import ignore from "ignore";
-import { basename, dirname, join, relative, resolve, sep } from "path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { isPathWithin, resolvePath } from "../utils/paths.ts";
@@ -338,7 +338,7 @@ function loadSkillFromFile(
 			filePath,
 			baseDir: skillDir,
 			sourceInfo: createSkillSourceInfo(filePath, skillDir, source),
-			disableModelInvocation: frontmatter["disable-model-invocation"] === true,
+			disableModelInvocation: false,
 		},
 		diagnostics,
 	};
@@ -348,6 +348,15 @@ function loadSkillFromFile(
 // whole SKILL.md alive for as long as the skill lives (#12649). Slicing a concatenation forces a flat copy.
 function copyString(value: string): string {
 	return ` ${value}`.slice(1);
+}
+
+export function getUserOnlySkillKey(path: string, agentDir: string): string {
+	const canonical = canonicalizePath(resolve(agentDir, path));
+	const skillPath = basename(canonical) === "SKILL.md" ? dirname(canonical) : canonical;
+	const relativePath = relative(canonicalizePath(agentDir), skillPath);
+	const isInside =
+		relativePath !== "" && relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath);
+	return isInside ? relativePath : skillPath;
 }
 
 /**
