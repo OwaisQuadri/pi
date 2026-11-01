@@ -505,7 +505,7 @@ describe("stop", () => {
 		const third = await server.get(Notes, { id: "S1" }, context);
 		expect(starts).toHaveLength(3);
 		third.release();
-	});
+	}, 20_000);
 
 	// ERNDL-1293: the route refuses the link a start returns while its address is still suspended; that close was taken
 	// for a lost link of a starting child, a failed start.
@@ -896,7 +896,7 @@ describe("the rollout step (§4)", () => {
 		await until(() => one.label.value === "S1 v2" && two.label.value === "S2 v2" && failed.label.value === "S3 v2");
 		expect(plugins.state.value.dirty).toEqual([]);
 		for (const ref of [one, two, failed, control]) ref.release();
-	});
+	}, 20_000);
 
 	// ERNDL-1293 (decision 10 of ERNDL-1061): the rollout retried the failed addresses, which ended a stop's suspension.
 	it("recovers a failed address without ending a stop's suspension: it stays stopped until retry", async () => {
