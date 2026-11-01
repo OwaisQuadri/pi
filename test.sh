@@ -99,8 +99,7 @@ else
 	test_env+=("NODE_COMPILE_CACHE=$test_root/cache/node-compile")
 fi
 
-# Preserve CI detection only for runner behavior and test reporting.
-for name in CI GITHUB_ACTIONS; do
+for name in CI GITHUB_ACTIONS VITEST_MAX_WORKERS; do
 	value="${!name-}"
 	[[ -z "$value" ]] || test_env+=("$name=$value")
 done
