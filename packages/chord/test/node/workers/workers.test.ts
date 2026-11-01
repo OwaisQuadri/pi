@@ -894,6 +894,7 @@ describe("the rollout step (§4)", () => {
 			["session|S3", { added: ["notes"], changed: [], removed: [] }],
 		]);
 		await until(() => one.label.value === "S1 v2" && two.label.value === "S2 v2" && failed.label.value === "S3 v2");
+		expect(plugins.state.value.dirty).not.toContain("notes");
 		for (const ref of [one, two, failed, control]) ref.release();
 	}, 20_000);
 
