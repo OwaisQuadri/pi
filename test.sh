@@ -99,10 +99,11 @@ else
 	test_env+=("NODE_COMPILE_CACHE=$test_root/cache/node-compile")
 fi
 
-for name in CI GITHUB_ACTIONS VITEST_MAX_WORKERS; do
+for name in CI GITHUB_ACTIONS; do
 	value="${!name-}"
 	[[ -z "$value" ]] || test_env+=("$name=$value")
 done
+test_env+=("VITEST_MAX_WORKERS=${VITEST_MAX_WORKERS:-2}")
 
 # Arguments replace the command run in the isolated environment (CI runs one suite: scripts/test-suite.sh <suite>).
 [[ $# -gt 0 ]] || set -- npm test
