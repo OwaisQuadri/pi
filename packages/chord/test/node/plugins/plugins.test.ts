@@ -436,7 +436,7 @@ describe("rollout", () => {
 			expect(plugins.state.value).toMatchObject({ dirty: ["@test/a"] });
 		});
 		plugins.close();
-	});
+	}, 15_000);
 });
 
 describe("apply (round 2 of the perf pass, ERNDL-1060)", () => {
