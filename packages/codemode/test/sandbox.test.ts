@@ -478,6 +478,21 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			expect(result.error.message).toContain("Show images with image()");
 		});
 
+		it("names the largest keys and the deletions that make room when the store is full", async () => {
+			const sandbox = createSandbox();
+			const kib = (count: number) => "x".repeat(count * 1024);
+			const result = await sandbox.execute(`store("e", "x".repeat(250 * 1024));`, {
+				store: { d: kib(190), a: kib(220), c: kib(200), b: kib(210) },
+			});
+			expect(result.ok).toBe(false);
+			if (result.ok) return;
+			expect(result.error.message).toContain(
+				'store("e") needs 256003 characters, and the store would exceed 1048576 characters of JSON by 47119. ' +
+					'Largest keys in characters: "a" 225283, "b" 215043, "c" 204803, "d" 194563. ' +
+					'To make room, call store("a", undefined); store() is for small state',
+			);
+		});
+
 		it("reserves the store and load names", () => {
 			const execute = () => undefined;
 			expect(() => newSandbox({ globals: [{ name: "store", execute }] })).toThrow(/Invalid global/);

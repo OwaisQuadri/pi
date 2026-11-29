@@ -311,14 +311,33 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		}
 		const next = storedChars - previous + key.length + json.length;
 		if (next > ${MAX_STORE_TOTAL_CHARS}) {
-			throw new RangeError(
-				"store is full: stored values would exceed ${MAX_STORE_TOTAL_CHARS} characters of JSON. Delete keys with store(key, undefined). " +
-					STORE_HINT,
-			);
+			throw new RangeError(storeFullMessage(key, key.length + json.length, next - ${MAX_STORE_TOTAL_CHARS}));
 		}
 		stored.set(key, json);
 		storedChars = next;
 		writes.set(key, json);
+	}
+
+	function storeFullMessage(key, needed, excess) {
+		const sizes = [];
+		for (const [name, json] of stored) if (name !== key) sizes.push([name, name.length + json.length]);
+		sizes.sort((a, b) => b[1] - a[1]);
+		let message =
+			"store is full: store(" + stringify(key) + ") needs " + needed + " characters, and the store would exceed ${MAX_STORE_TOTAL_CHARS} characters of JSON by " + excess + ". ";
+		message += "Largest keys in characters: " + sizes.slice(0, 10).map(([name, size]) => stringify(name) + " " + size).join(", ") + ". ";
+		if (needed > ${MAX_STORE_TOTAL_CHARS}) {
+			message += "The new value alone is too large, so deleting keys cannot make room. ";
+		} else {
+			const deletions = [];
+			let freed = 0;
+			for (const [name, size] of sizes) {
+				if (freed >= excess) break;
+				deletions.push("store(" + stringify(name) + ", undefined);");
+				freed += size;
+			}
+			message += "To make room, call " + deletions.join(" ") + " ";
+		}
+		return message + STORE_HINT;
 	}
 
 	function load(key) {
