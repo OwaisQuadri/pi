@@ -54,6 +54,7 @@ export function createWriteToolDefinition(
 		promptGuidelines: [...writeToolSystemPromptContribution.guidelines],
 		parameters: writeSchema,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
+		executionMode: "sequential",
 		async execute(
 			_toolCallId,
 			{ path, content }: { path: string; content: string },
