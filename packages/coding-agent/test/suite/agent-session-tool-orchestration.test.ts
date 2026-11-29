@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import { createToolSearchExtension } from "../../src/extensions/tool-search/index.ts";
-import { createHarness, type Harness } from "./harness.ts";
+import { createHarness, getToolResult, type Harness } from "./harness.ts";
 
 /**
  * A tool that calls other tools, built only on the extension API: its own name, exposure, loadout
@@ -141,5 +141,24 @@ describe("AgentSession tool orchestration", () => {
 		await harness.session.prompt("go");
 		const result = harness.session.messages.find((message) => message.role === "toolResult");
 		expect(result && "nestedCalls" in result).toBe(false);
+	});
+
+	it("runs a write before a later call in the same turn, so that call sees the file", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("write", { path: "note.txt", content: "written first" }),
+					fauxToolCall("read", { path: "note.txt" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("go");
+		const read = getToolResult(harness, "read");
+		expect(read.isError).toBe(false);
+		expect(read.content).toEqual([{ type: "text", text: "written first" }]);
 	});
 });
