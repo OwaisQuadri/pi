@@ -505,6 +505,23 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			);
 		});
 
+		it("limits the store-full lists to 10 keys and counts the rest", async () => {
+			const sandbox = createSandbox();
+			const store = Object.fromEntries(
+				Array.from({ length: 60 }, (_, index) => [`k${index + 10}`, "x".repeat(17 * 1024)]),
+			);
+			const result = await sandbox.execute(`store("e", "x".repeat(250 * 1024));`, { store });
+			expect(result.ok).toBe(false);
+			if (result.ok) return;
+			expect(result.error.message).toContain("by 252207. ");
+			expect(result.error.message).toContain(
+				' "k19" 17413 and 50 more keys. To make room, call store("k10", undefined);',
+			);
+			expect(result.error.message).toContain(
+				'store("k19", undefined); Then delete 5 more keys, next largest first. store() is for small state',
+			);
+		});
+
 		it("reserves the store and load names", () => {
 			const execute = () => undefined;
 			expect(() => newSandbox({ globals: [{ name: "store", execute }] })).toThrow(/Invalid global/);
