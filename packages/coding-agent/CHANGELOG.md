@@ -17,6 +17,8 @@
 - Fixed Markdown links to relative or absolute file paths being styled as clickable but doing nothing; existing files now open as `file://` links (resolved against the session cwd, line suffixes dropped) and other unopenable links render as plain text with their target
 - Fixed self-rendered tool rows (the `edit` tool) building their lines again on every frame, which made the whole transcript compare and copy them: an unchanged row returns the same lines ([#13060](https://github.com/earendil-works/pi/pull/13060))
 - Fixed cached colors going stale after a theme change in an editor or dialog that was hidden at the time (restored after `/settings` or a covered extension dialog), after previewing a theme that fails to load, and when the theme file changes while a `session_start` dialog is open ([#13061](https://github.com/earendil-works/pi/pull/13061))
+- Fixed a tool call that used a file failing with "No such file or directory" when it ran in parallel with the `write` call that created the file. `write` and `edit` calls now run in order with the other calls in their batch
+- Fixed codemode reporting that an active tool does not exist when the tool can only be called directly by the model. The error now says to call the tool directly
 
 ## [1.10.0] - 2026-12-11
 
