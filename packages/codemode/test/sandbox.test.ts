@@ -526,12 +526,19 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			const sandbox = createSandbox();
 			const kib = (count: number) => "x".repeat(count * 1024);
 			const result = await sandbox.execute(`store("e", "x".repeat(250 * 1024));`, {
-				store: { ["L".repeat(100)]: kib(220), b: kib(210), c: kib(200), d: kib(190), f: kib(180) },
+				store: {
+					["L".repeat(100)]: kib(220),
+					["S".repeat(100)]: kib(1),
+					b: kib(210),
+					c: kib(200),
+					d: kib(190),
+					f: kib(180),
+				},
 			});
 			expect(result.ok).toBe(false);
 			if (result.ok) return;
 			expect(result.error.message).toContain(
-				'To make room, call store("b", undefined); Also delete the key whose name is longer than 80 characters. store() is for small state',
+				'To make room, call store("b", undefined); Also delete the largest key whose name is longer than 80 characters. store() is for small state',
 			);
 			const onlyLong = await sandbox.execute(`store("e", "x".repeat(250 * 1024));`, {
 				store: { ["L".repeat(100)]: kib(900) },
@@ -539,7 +546,7 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			expect(onlyLong.ok).toBe(false);
 			if (onlyLong.ok) return;
 			expect(onlyLong.error.message).toContain(
-				"To make room, delete the key whose name is longer than 80 characters. store() is for small state",
+				"To make room, delete the largest key whose name is longer than 80 characters. store() is for small state",
 			);
 			const mixed = await sandbox.execute(`store("e", "x".repeat(250 * 1024));`, {
 				store: {
@@ -550,7 +557,7 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			expect(mixed.ok).toBe(false);
 			if (mixed.ok) return;
 			expect(mixed.error.message).toContain(
-				'store("k19", undefined); Also delete the key whose name is longer than 80 characters. Then delete the next 5 largest keys. store() is for small state',
+				'store("k19", undefined); Also delete the largest key whose name is longer than 80 characters. Then delete the next 5 largest keys. store() is for small state',
 			);
 		});
 
