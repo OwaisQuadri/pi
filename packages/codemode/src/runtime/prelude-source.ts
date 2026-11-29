@@ -335,8 +335,9 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		const largest = sizes.length
 			? "Largest keys in characters: " + sizes.slice(0, 10).map(([name, size]) => label(name) + " " + size).join(", ") + more(sizes.length) + ". "
 			: "";
-		const deletions = sizes.slice(0, Math.min(deletionCount, 10)).map(([name]) => "store(" + label(name) + ", undefined);").join(" ");
-		const rest = deletionCount > 10 ? " Then delete " + (deletionCount - 10) + " more keys, next largest first." : "";
+		const shown = sizes.slice(0, deletionCount).filter(([name]) => name.length <= 80).slice(0, 10);
+		const deletions = shown.map(([name]) => "store(" + stringify(name) + ", undefined);").join(" ");
+		const rest = deletionCount > shown.length ? " Then delete " + (deletionCount - shown.length) + " more of the largest keys." : "";
 		const room = freed >= excess && deletionCount ? "To make room, call " + deletions + rest + " " : "";
 		return (
 			"store is full: store(" + label(key) + ") needs " + needed + " characters, and the store would exceed ${MAX_STORE_TOTAL_CHARS} characters of JSON by " + excess + ". " +
