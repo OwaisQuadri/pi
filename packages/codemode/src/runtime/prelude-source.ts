@@ -342,7 +342,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		const steps = [];
 		if (shown.length) steps.push("To make room, call " + shown.map(([name]) => "store(" + stringify(name) + ", undefined);").join(" "));
 		if (longCount) {
-			const longKeys = longCount === 1 ? "the key whose name is" : "the " + longCount + " keys whose names are";
+			const longKeys = longCount === 1 ? "the largest key whose name is" : "the " + longCount + " largest keys whose names are";
 			steps.push((steps.length ? "Also delete " : "To make room, delete ") + longKeys + " longer than 80 characters.");
 		}
 		if (named.length > shown.length) steps.push("Then delete the next " + plural(named.length - shown.length, "largest key") + ".");
