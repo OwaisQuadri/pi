@@ -9,6 +9,8 @@
 ### Fixed
 
 - Fixed the `bash` tool's timeout message for a shell that had already exited counting the shell's run time from after the setup that follows `spawn()` instead of from when `spawn()` returned, so slow setup made a shell that ran `sleep 0.2` report "exited with code 3 after 0 seconds" ([#11613](https://github.com/earendil-works/pi/issues/11613))
+- Fixed a tool call that used a file failing with "No such file or directory" when it ran in parallel with the `write` call that created the file. `write` and `edit` calls now run in order with the other calls in their batch
+- Fixed codemode reporting that an active tool does not exist when the tool can only be called directly by the model. The error now says to call the tool directly
 
 ## [1.11.0] - 2026-12-21
 
