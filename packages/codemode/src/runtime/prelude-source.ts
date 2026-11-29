@@ -341,12 +341,12 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		const longCount = deletionCount - named.length;
 		const steps = [];
 		if (shown.length) steps.push("To make room, call " + shown.map(([name]) => "store(" + stringify(name) + ", undefined);").join(" "));
-		if (named.length > shown.length) steps.push("Then delete the next " + plural(named.length - shown.length, "largest key") + ".");
 		if (longCount) {
 			const longKeys = longCount === 1 ? "the key whose name is" : "the " + longCount + " keys whose names are";
 			steps.push((steps.length ? "Also delete " : "To make room, delete ") + longKeys + " longer than 80 characters.");
 		}
-		const room = freed >= excess && deletionCount ? steps.join(" ") + " " : "";
+		if (named.length > shown.length) steps.push("Then delete the next " + plural(named.length - shown.length, "largest key") + ".");
+		const room = freed >= excess ? steps.join(" ") + " " : "";
 		return (
 			"store is full: store(" + label(key) + ") needs " + needed + " characters, and the store would exceed ${MAX_STORE_TOTAL_CHARS} characters of JSON by " + excess + ". " +
 			largest + room + STORE_HINT
