@@ -251,4 +251,5 @@ export interface CodemodeExecuteOptions {
 	 * `store()` calls come back as `result.storeWrites`; persisting them is up to the caller.
 	 */
 	store?: Readonly<Record<string, unknown>>;
+	directTools?: readonly string[];
 }

@@ -601,7 +601,9 @@ export async function executeCodemode(
 			},
 		});
 		const store = ctx ? readCodemodeStore(ctx.sessionManager.getBranch()) : {};
-		result = await sandbox.execute(code, { signal, store });
+		const callableNames = new Set(callable.map((tool) => tool.name));
+		const directTools = (options.getActiveToolNames?.() ?? []).filter((name) => !callableNames.has(name));
+		result = await sandbox.execute(code, { signal, store, directTools });
 	} finally {
 		await sandbox?.close();
 		if (reserved) {
