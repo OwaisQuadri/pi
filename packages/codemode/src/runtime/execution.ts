@@ -174,6 +174,7 @@ interface ExecutionOptions {
 	tools: readonly CodemodeDeclaredTool[];
 	globals: readonly CodemodeDeclaredGlobal[];
 	pendingNamespaces: readonly string[];
+	directTools: readonly string[];
 	/** Run the script's calls (a pending namespace's through `pending`); unused when `control` is set. */
 	executors: {
 		tools: ReadonlyMap<string, CodemodeTool>;
@@ -242,6 +243,7 @@ class Execution {
 			})),
 			globals: options.globals.map((global) => ({ name: global.name, spread: global.spread === true })),
 			pendingNamespaces: [...options.pendingNamespaces],
+			directTools: options.directTools,
 			memoryLimitBytes: options.memoryLimitBytes,
 			store: options.store,
 			...(options.deterministic ? { deterministic: options.deterministic } : {}),
@@ -522,6 +524,7 @@ export class CodemodeSandboxBase {
 			tools: [...tools.values()],
 			globals: [...this.globalsByName.values()],
 			pendingNamespaces: options.pendingNamespaces ?? [],
+			directTools: options.directTools ?? [],
 			executors: { tools, globals: this.globalsByName, pending: options.executePending },
 			timeoutMs: options.timeoutMs ?? this.timeoutMs,
 			signal: options.signal,
@@ -563,6 +566,7 @@ export class CodemodeSandboxBase {
 			tools,
 			globals,
 			pendingNamespaces: options.pendingNamespaces ?? [],
+			directTools: [],
 			executors: { tools: new Map(), globals: new Map() },
 			timeoutMs: options.timeoutMs ?? Number.POSITIVE_INFINITY,
 			signal: options.signal,
