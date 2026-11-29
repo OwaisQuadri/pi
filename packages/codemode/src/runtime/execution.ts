@@ -173,7 +173,7 @@ interface ExecutionOptions {
 	code: string;
 	tools: readonly CodemodeDeclaredTool[];
 	globals: readonly CodemodeDeclaredGlobal[];
-	directTools: readonly string[];
+	modelOnlyTools: readonly string[];
 	/** Run the script's calls; unused when `control` is set. */
 	executors: { tools: ReadonlyMap<string, CodemodeTool>; globals: ReadonlyMap<string, CodemodeTool> };
 	timeoutMs: number;
@@ -235,7 +235,7 @@ class Execution {
 				description: tool.description ?? "",
 			})),
 			globals: options.globals.map((global) => ({ name: global.name, spread: global.spread === true })),
-			directTools: options.directTools,
+			modelOnlyTools: options.modelOnlyTools.map((name) => ({ name, jsName: toCodemodeIdentifier(name) })),
 			memoryLimitBytes: options.memoryLimitBytes,
 			store: options.store,
 			...(options.deterministic ? { deterministic: options.deterministic } : {}),
@@ -507,7 +507,7 @@ export class CodemodeSandboxBase {
 			code,
 			tools: [...tools.values()],
 			globals: [...this.globalsByName.values()],
-			directTools: options.directTools ?? [],
+			modelOnlyTools: options.modelOnlyTools ?? [],
 			executors: { tools, globals: this.globalsByName },
 			timeoutMs: options.timeoutMs ?? this.timeoutMs,
 			signal: options.signal,
@@ -548,7 +548,7 @@ export class CodemodeSandboxBase {
 			code,
 			tools,
 			globals,
-			directTools: [],
+			modelOnlyTools: [],
 			executors: { tools: new Map(), globals: new Map() },
 			timeoutMs: options.timeoutMs ?? Number.POSITIVE_INFINITY,
 			signal: options.signal,

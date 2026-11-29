@@ -532,6 +532,34 @@ describe("AgentSession codemode tool", () => {
 		expect(text).toContain("Tool calls made before the failure (they are not undone): echo (ok)");
 		expect((result.details as unknown as CodemodeToolDetails).calls.map((call) => call.name)).toEqual(["echo"]);
 	});
+
+	it("tells a script to leave active model-only tools to the model, but not the codemode tool itself", async () => {
+		const harness = await setup([
+			(pi: ExtensionAPI) =>
+				pi.registerTool({
+					...createToolDefinitionFromAgentTool({ ...statsTool, name: "ask-user" }),
+					exposure: "model-only",
+				}),
+		]);
+		harness.session.setActiveToolsByName(["codemode", "ask-user"]);
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("codemode", {
+						code: `const messages = [];\nfor (const read of [() => tools.ask_user, () => tools.codemode]) {\n\ttry { read(); } catch (error) { messages.push(error.message); }\n}\ntext(JSON.stringify(messages));`,
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("go");
+
+		const [modelOnly, codemode] = JSON.parse(resultText(codemodeResult(harness))) as string[];
+		expect(modelOnly).toBe("ask-user can only be called directly by the model, not from codemode; call it directly");
+		expect(codemode).toMatch(/^tools\.codemode does not exist\./);
+	});
 });
 
 describe("codemode options and store", () => {

@@ -45,7 +45,7 @@ export const MAX_OUTPUT_ITEMS = 100_000;
 const IMAGE_HELPER_EXPECTS =
 	'image expects a non-empty image URL string, an object with image_url, or an image block { type: "image", data, mimeType }';
 
-export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson, directToolsJson) {
+export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson, modelOnlyToolsJson) {
 	"use strict";
 
 	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
@@ -229,14 +229,15 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 	// Reading a member that does not exist throws an error that names the close matches, instead of
 	// a later "not a function". \`in\` checks still work.
 	const comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
-	function guard(target, label, names, hint, directNames = []) {
+	function guard(target, label, names, hint, modelOnlyTools = []) {
 		return new Proxy(target, {
 			get(object, property, receiver) {
 				if (typeof property !== "string" || property in object || property in Object.prototype || property === "then" || property === "toJSON") {
 					return Reflect.get(object, property, receiver);
 				}
-				if (directNames.includes(property)) {
-					throw new TypeErrorCtor(property + " is a direct tool and is not available inside codemode; call it directly");
+				const modelOnly = modelOnlyTools.find((tool) => tool.name === property || tool.jsName === property);
+				if (modelOnly) {
+					throw new TypeErrorCtor(modelOnly.name + " can only be called directly by the model, not from codemode; call it directly");
 				}
 				const wanted = comparable(property);
 				const exact = names.filter((name) => comparable(name) === wanted);
@@ -255,7 +256,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		"tools",
 		allTools.map((tool) => tool.name),
 		"ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.",
-		parse(directToolsJson),
+		parse(modelOnlyToolsJson),
 	);
 
 	const namespaces = new Map();

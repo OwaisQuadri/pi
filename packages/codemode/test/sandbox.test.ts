@@ -409,14 +409,16 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			).toEqual([true, false, "undefined", "{}"]);
 		});
 
-		it("says that a direct tool must be called directly", async () => {
+		it("says that a model-only tool must be called directly, by name or by identifier", async () => {
 			const sandbox = createSandbox([echo]);
-			const result = await sandbox.execute("return tools.autonomous_mode;", { directTools: ["autonomous_mode"] });
-			expect(result.ok).toBe(false);
-			if (result.ok) return;
-			expect(result.error.message).toBe(
-				"autonomous_mode is a direct tool and is not available inside codemode; call it directly",
-			);
+			for (const code of ["return tools['ask-user'];", "return tools.ask_user;"]) {
+				const result = await sandbox.execute(code, { modelOnlyTools: ["ask-user"] });
+				expect(result.ok).toBe(false);
+				if (result.ok) return;
+				expect(result.error.message).toBe(
+					"ask-user can only be called directly by the model, not from codemode; call it directly",
+				);
+			}
 		});
 
 		it("supports register and unregister between executions", async () => {
