@@ -518,7 +518,20 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 				' "k19" 17413 and 50 more keys. To make room, call store("k10", undefined);',
 			);
 			expect(result.error.message).toContain(
-				'store("k19", undefined); Then delete 5 more keys, next largest first. store() is for small state',
+				'store("k19", undefined); Then delete 5 more of the largest keys. store() is for small state',
+			);
+		});
+
+		it("leaves a shortened key out of the store-full deletion calls", async () => {
+			const sandbox = createSandbox();
+			const kib = (count: number) => "x".repeat(count * 1024);
+			const result = await sandbox.execute(`store("e", "x".repeat(250 * 1024));`, {
+				store: { ["L".repeat(100)]: kib(220), b: kib(210), c: kib(200), d: kib(190), f: kib(180) },
+			});
+			expect(result.ok).toBe(false);
+			if (result.ok) return;
+			expect(result.error.message).toContain(
+				'To make room, call store("b", undefined); Then delete 1 more of the largest keys. store() is for small state',
 			);
 		});
 
