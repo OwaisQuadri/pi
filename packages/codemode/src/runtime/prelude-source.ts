@@ -53,7 +53,7 @@ export const MAX_OUTPUT_ITEMS = 100_000;
 const IMAGE_HELPER_EXPECTS =
 	'image expects a non-empty image URL string, an object with image_url, or an image block { type: "image", data, mimeType }';
 
-export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson, pendingJson, directToolsJson) {
+export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson, pendingJson, modelOnlyToolsJson) {
 	"use strict";
 
 	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
@@ -276,7 +276,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 	const toolNames = allTools.map((tool) => tool.name);
 	const toolsHint = (prefix) => (property) =>
 		hasApi ? 'await api("' + prefix + property + '") shows the APIs it may mean.' : "ALL_TOOLS lists every tool.";
-	const directNames = parse(directToolsJson);
+	const modelOnlyTools = parse(modelOnlyToolsJson);
 
 	// Models often write a namespace as a member: tools.a__b.c (or tools.a.b.c) calls tools.a__b__c. A namespace is a
 	// frozen function holding the tools below it, never listed in tools; calling it, as models also do, says what to call.
@@ -352,8 +352,9 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		});
 	}
 	const toolsProxy = guard(tools, "tools", toolNames, toolsHint(""), (property) => {
-		if (directNames.includes(property)) {
-			throw new TypeErrorCtor(property + " is a direct tool and is not available inside codemode; call it directly");
+		const modelOnly = modelOnlyTools.find((tool) => tool.name === property || tool.jsName === property);
+		if (modelOnly) {
+			throw new TypeErrorCtor(modelOnly.name + " can only be called directly by the model, not from codemode; call it directly");
 		}
 		return namespaceOf(property);
 	});
