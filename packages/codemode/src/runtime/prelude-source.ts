@@ -328,17 +328,25 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		for (const [name, json] of stored) if (name !== key) sizes.push([name, name.length + json.length]);
 		sizes.sort((a, b) => b[1] - a[1]);
 		const label = (name) => stringify(name.length > 80 ? name.slice(0, 80) + "..." : name);
-		const more = (count) => (count > 10 ? " and " + (count - 10) + " more keys" : "");
+		const plural = (count, noun) => count + " " + noun + (count === 1 ? "" : "s");
+		const more = (count) => (count > 10 ? " and " + plural(count - 10, "more key") : "");
 		let deletionCount = 0;
 		let freed = 0;
 		while (deletionCount < sizes.length && freed < excess) freed += sizes[deletionCount++][1];
 		const largest = sizes.length
 			? "Largest keys in characters: " + sizes.slice(0, 10).map(([name, size]) => label(name) + " " + size).join(", ") + more(sizes.length) + ". "
 			: "";
-		const shown = sizes.slice(0, deletionCount).filter(([name]) => name.length <= 80).slice(0, 10);
-		const deletions = shown.map(([name]) => "store(" + stringify(name) + ", undefined);").join(" ");
-		const rest = deletionCount > shown.length ? " Then delete " + (deletionCount - shown.length) + " more of the largest keys." : "";
-		const room = freed >= excess && deletionCount ? "To make room, call " + deletions + rest + " " : "";
+		const named = sizes.slice(0, deletionCount).filter(([name]) => name.length <= 80);
+		const shown = named.slice(0, 10);
+		const longCount = deletionCount - named.length;
+		const steps = [];
+		if (shown.length) steps.push("To make room, call " + shown.map(([name]) => "store(" + stringify(name) + ", undefined);").join(" "));
+		if (named.length > shown.length) steps.push("Then delete the next " + plural(named.length - shown.length, "largest key") + ".");
+		if (longCount) {
+			const longKeys = longCount === 1 ? "the key whose name is" : "the " + longCount + " keys whose names are";
+			steps.push((steps.length ? "Also delete " : "To make room, delete ") + longKeys + " longer than 80 characters.");
+		}
+		const room = freed >= excess && deletionCount ? steps.join(" ") + " " : "";
 		return (
 			"store is full: store(" + label(key) + ") needs " + needed + " characters, and the store would exceed ${MAX_STORE_TOTAL_CHARS} characters of JSON by " + excess + ". " +
 			largest + room + STORE_HINT
