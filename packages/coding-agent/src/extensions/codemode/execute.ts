@@ -34,6 +34,7 @@ import { writeOutputFile } from "../../utils/output-files.ts";
 import {
 	CODEMODE_DOCS_PATH,
 	CODEMODE_STORE_ENTRY_TYPE,
+	CODEMODE_TOOL_NAME,
 	type CodemodeModelRuntime,
 	type CodemodeNestedCall,
 	type CodemodeStoreEntryData,
@@ -643,8 +644,10 @@ export async function executeCodemode(
 		});
 		const store = ctx ? readCodemodeStore(ctx.sessionManager.getBranch()) : {};
 		const callableNames = new Set(callable.map((tool) => tool.name));
-		const directTools = (options.getActiveToolNames?.() ?? []).filter((name) => !callableNames.has(name));
-		result = await sandbox.execute(code, { signal, store, directTools });
+		const modelOnlyTools = (options.getActiveToolNames?.() ?? []).filter(
+			(name) => name !== CODEMODE_TOOL_NAME && !callableNames.has(name),
+		);
+		result = await sandbox.execute(code, { signal, store, modelOnlyTools });
 	} finally {
 		await sandbox?.close();
 		if (reserved) {
