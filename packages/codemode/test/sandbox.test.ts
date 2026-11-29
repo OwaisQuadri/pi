@@ -541,6 +541,17 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			expect(onlyLong.error.message).toContain(
 				"To make room, delete the key whose name is longer than 80 characters. store() is for small state",
 			);
+			const mixed = await sandbox.execute(`store("e", "x".repeat(250 * 1024));`, {
+				store: {
+					...Object.fromEntries(Array.from({ length: 60 }, (_, index) => [`k${index + 10}`, kib(17)])),
+					["L".repeat(100)]: kib(17) + "x".repeat(50),
+				},
+			});
+			expect(mixed.ok).toBe(false);
+			if (mixed.ok) return;
+			expect(mixed.error.message).toContain(
+				'store("k19", undefined); Also delete the key whose name is longer than 80 characters. Then delete the next 5 largest keys. store() is for small state',
+			);
 		});
 
 		it("reserves the store and load names", () => {
