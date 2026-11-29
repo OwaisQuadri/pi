@@ -47,6 +47,7 @@ export function createCodemodeExtension(options: CodemodeExtensionOptions = {}):
 					new Map(pi.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []] as const)),
 				getMode,
 				getListedTools: () => listed,
+				getActiveToolNames: () => pi.getActiveTools(),
 			}),
 			defaultActive: false,
 		});

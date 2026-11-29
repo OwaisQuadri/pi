@@ -82,6 +82,7 @@ export interface CodemodeToolOptions {
 	 * undefined: every active direct tool.
 	 */
 	getListedTools?: () => ReadonlySet<string> | undefined;
+	getActiveToolNames?: () => readonly string[];
 }
 
 const TEXT_OUTPUT_SCHEMA: CodemodeJsonSchema = { type: "string" };

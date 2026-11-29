@@ -503,6 +503,16 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			expect(none.ok ? "" : none.error.message).toContain("tools.mcp__radiu does not exist.");
 		});
 
+		it("says that a direct tool must be called directly", async () => {
+			const sandbox = createSandbox([echo]);
+			const result = await sandbox.execute("return tools.autonomous_mode;", { directTools: ["autonomous_mode"] });
+			expect(result.ok).toBe(false);
+			if (result.ok) return;
+			expect(result.error.message).toBe(
+				"autonomous_mode is a direct tool and is not available inside codemode; call it directly",
+			);
+		});
+
 		it("supports register and unregister between executions", async () => {
 			const sandbox = createSandbox();
 			sandbox.registerTool(echo);
