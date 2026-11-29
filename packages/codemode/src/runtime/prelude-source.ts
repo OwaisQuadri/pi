@@ -326,22 +326,17 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		const sizes = [];
 		for (const [name, json] of stored) if (name !== key) sizes.push([name, name.length + json.length]);
 		sizes.sort((a, b) => b[1] - a[1]);
-		let message =
-			"store is full: store(" + stringify(key) + ") needs " + needed + " characters, and the store would exceed ${MAX_STORE_TOTAL_CHARS} characters of JSON by " + excess + ". ";
-		message += "Largest keys in characters: " + sizes.slice(0, 10).map(([name, size]) => stringify(name) + " " + size).join(", ") + ". ";
-		if (needed > ${MAX_STORE_TOTAL_CHARS}) {
-			message += "The new value alone is too large, so deleting keys cannot make room. ";
-		} else {
-			const deletions = [];
-			let freed = 0;
-			for (const [name, size] of sizes) {
-				if (freed >= excess) break;
-				deletions.push("store(" + stringify(name) + ", undefined);");
-				freed += size;
-			}
-			message += "To make room, call " + deletions.join(" ") + " ";
-		}
-		return message + STORE_HINT;
+		const label = (name) => stringify(name.length > 80 ? name.slice(0, 80) + "..." : name);
+		const more = (count) => (count > 10 ? " and " + (count - 10) + " more keys" : "");
+		let deletionCount = 0;
+		let freed = 0;
+		while (deletionCount < sizes.length && freed < excess) freed += sizes[deletionCount++][1];
+		return (
+			"store is full: store(" + stringify(key) + ") needs " + needed + " characters, and the store would exceed ${MAX_STORE_TOTAL_CHARS} characters of JSON by " + excess + ". " +
+			"Largest keys in characters: " + sizes.slice(0, 10).map(([name, size]) => label(name) + " " + size).join(", ") + more(sizes.length) + ". " +
+			"To make room, call " + sizes.slice(0, Math.min(deletionCount, 10)).map(([name]) => "store(" + label(name) + ", undefined);").join(" ") + more(deletionCount) + " " +
+			STORE_HINT
+		);
 	}
 
 	function load(key) {
