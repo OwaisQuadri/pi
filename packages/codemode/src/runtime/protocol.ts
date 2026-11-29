@@ -18,6 +18,7 @@ export interface VmStartData {
 	globals: { name: string; spread: boolean }[];
 	/** Namespaces whose tools may arrive while the script runs: their undeclared members call by name. */
 	pendingNamespaces: string[];
+	directTools: readonly string[];
 	memoryLimitBytes: number | undefined;
 	/** Snapshot for `load()`: key to JSON text. */
 	store: Record<string, string>;
