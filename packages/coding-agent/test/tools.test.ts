@@ -325,6 +325,11 @@ describe("Coding Agent Tools", () => {
 
 			expect(getTextOutput(result)).toContain("Successfully wrote");
 		});
+
+		it("runs write and edit one at a time, so a later call in the batch sees the file", () => {
+			expect(writeTool.executionMode).toBe("sequential");
+			expect(editTool.executionMode).toBe("sequential");
+		});
 	});
 
 	describe("edit tool", () => {
