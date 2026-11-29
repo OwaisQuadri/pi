@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `VmStartData` has a new required field, `modelOnlyTools`. Deploy the codemode client and the remote Durable Object (`serveCodemodeRemote`) together
+
+### Added
+
+- Added the `modelOnlyTools` execute option: a script that reads one of these tools gets an error that says to call the tool directly, instead of an error that says the tool does not exist
+
+### Changed
+
+- The store-full error now lists the largest keys with their sizes, and the `store(key, undefined)` calls that free enough space
+
 ## [1.6.1] - 2026-11-25
 
 ## [1.6.0] - 2026-11-20
