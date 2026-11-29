@@ -332,11 +332,15 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		let deletionCount = 0;
 		let freed = 0;
 		while (deletionCount < sizes.length && freed < excess) freed += sizes[deletionCount++][1];
+		const largest = sizes.length
+			? "Largest keys in characters: " + sizes.slice(0, 10).map(([name, size]) => label(name) + " " + size).join(", ") + more(sizes.length) + ". "
+			: "";
+		const deletions = sizes.slice(0, Math.min(deletionCount, 10)).map(([name]) => "store(" + label(name) + ", undefined);").join(" ");
+		const rest = deletionCount > 10 ? " Then delete " + (deletionCount - 10) + " more keys, next largest first." : "";
+		const room = freed >= excess && deletionCount ? "To make room, call " + deletions + rest + " " : "";
 		return (
-			"store is full: store(" + stringify(key) + ") needs " + needed + " characters, and the store would exceed ${MAX_STORE_TOTAL_CHARS} characters of JSON by " + excess + ". " +
-			"Largest keys in characters: " + sizes.slice(0, 10).map(([name, size]) => label(name) + " " + size).join(", ") + more(sizes.length) + ". " +
-			"To make room, call " + sizes.slice(0, Math.min(deletionCount, 10)).map(([name]) => "store(" + label(name) + ", undefined);").join(" ") + more(deletionCount) + " " +
-			STORE_HINT
+			"store is full: store(" + label(key) + ") needs " + needed + " characters, and the store would exceed ${MAX_STORE_TOTAL_CHARS} characters of JSON by " + excess + ". " +
+			largest + room + STORE_HINT
 		);
 	}
 
