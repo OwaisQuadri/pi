@@ -12,7 +12,7 @@ fi
 temp_parent="${TMPDIR:-/tmp}"
 temp_parent="${temp_parent%/}"
 temp_parent="$(cd "$temp_parent" && pwd -P)"
-test_root="$(mktemp -d "$temp_parent/pi-test.XXXXXX")"
+test_root="$(mktemp -d "$temp_parent/pi.XXXXXX")"
 git_askpass="$(type -P false)"
 readonly temp_parent test_root git_askpass
 
@@ -26,7 +26,7 @@ cleanup() {
 	trap - EXIT
 
 	case "$test_root" in
-		"$temp_parent"/pi-test.*)
+		"$temp_parent"/pi.??????)
 			if [[ -d "$test_root" && ! -L "$test_root" && -f "$test_root/.pi-test-owned" ]]; then
 				rm -rf -- "$test_root"
 			else
