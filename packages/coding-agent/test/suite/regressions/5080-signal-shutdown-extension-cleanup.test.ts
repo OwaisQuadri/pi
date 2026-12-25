@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import chalk from "chalk";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { APP_NAME } from "../../../src/config.ts";
+import { APP_NAME, ENV_AGENT_DIR } from "../../../src/config.ts";
 import type { SessionManager } from "../../../src/core/session-manager.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 
@@ -148,6 +148,7 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 		setStdoutIsTTY(true);
 		const order: string[] = [];
 		const context = createContext(order, createSessionManager({ sessionFile: createTempFile() }));
+		vi.stubEnv(ENV_AGENT_DIR, undefined);
 
 		await callShutdown(context);
 
