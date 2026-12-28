@@ -84,7 +84,12 @@ function defineImageSlot(target: object, key: string, image: object): void {
 	function set(this: object, value: unknown): void {
 		const descriptor = Object.getOwnPropertyDescriptor(this, key);
 		if (descriptor?.configurable === false) {
-			if (Object.isFrozen(this)) throw new TypeError("Cannot replace a frozen image");
+			if (
+				Object.isFrozen(this) &&
+				(!Array.isArray(this) || !Object.getOwnPropertyDescriptor(this, "length")?.writable)
+			) {
+				throw new TypeError("Cannot replace a frozen image");
+			}
 			slot.value = value;
 			return;
 		}
