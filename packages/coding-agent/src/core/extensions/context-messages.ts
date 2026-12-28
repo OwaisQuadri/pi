@@ -47,9 +47,9 @@ function collectImages(messages: AgentMessage[], images: Map<object, DeferredIma
 			let value: unknown = descriptor.value;
 			if (!Object.hasOwn(descriptor, "value")) {
 				if (!descriptor.get) return false;
-				const read = key === "data" && source !== messages && sessionImageReader(source, descriptor);
-				if (read) {
-					images.set(source, { read, placeholder: {} });
+				const reader = key === "data" && source !== messages && sessionImageReader(source, descriptor);
+				if (reader) {
+					if (reader.kind === "snapshot") images.set(source, { read: reader.read, placeholder: {} });
 					continue;
 				}
 				const slot = imageSlots.get(descriptor.get);
@@ -94,14 +94,22 @@ function defineImageSlot(target: object, key: string, image: object): void {
 	}
 
 	function replacementOwner(receiver: object, descriptor: PropertyDescriptor | undefined): object {
+		while (!descriptor) {
+			const parent: object | null = Object.getPrototypeOf(receiver);
+			if (!parent) break;
+			receiver = parent;
+			descriptor = Object.getOwnPropertyDescriptor(receiver, key);
+			if (types.isProxy(receiver)) break;
+		}
 		if (!isSealedSlot(descriptor) || !types.isProxy(receiver)) return receiver;
 		return isSealedSlot(Object.getOwnPropertyDescriptor(target, key)) ? target : receiver;
 	}
 
 	function get(this: object): unknown {
 		if (deferredSlots?.get(this)?.has(get)) return valueFor(this);
-		const descriptor = Object.getOwnPropertyDescriptor(this, key);
-		const value = valueFor(replacementOwner(this, descriptor));
+		const isProxy = types.isProxy(this);
+		const descriptor = isProxy && !replacements ? undefined : Object.getOwnPropertyDescriptor(this, key);
+		const value = replacements ? valueFor(replacementOwner(this, descriptor)) : image;
 		if (value !== null && typeof value === "object") {
 			const pending = pendingImages.get(value);
 			if (pending) {
@@ -109,7 +117,7 @@ function defineImageSlot(target: object, key: string, image: object): void {
 				pendingImages.delete(value);
 			}
 		}
-		if (descriptor?.get === get && descriptor.configurable) {
+		if (!isProxy && descriptor?.get === get && descriptor.configurable) {
 			Object.defineProperty(this, key, { value, writable: true });
 		}
 		return value;
