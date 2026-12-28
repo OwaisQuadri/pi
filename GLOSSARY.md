@@ -10,8 +10,8 @@ Pi keeps a record of a session so you can revisit earlier messages and their ima
 A private copy of historical image data, separate from the session file.
 _Avoid_: Session backup
 
-**Deferred image reference**:
-A property or array slot that loads the prompt’s copy of an image on first access. References to the same historical image share one editable copy in that prompt.
+**Image reader**:
+The `data` property of a historical image uses this function to read the image from a **Snapshot**. Pi copies the image data into the prompt before it runs context handlers.
 _Avoid_: Image placeholder
 
 **Committed length**:

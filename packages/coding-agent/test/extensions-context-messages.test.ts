@@ -7,12 +7,11 @@ import { readSync } from "fs";
 import { describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
-import { copyContextMessages } from "../src/core/extensions/context-messages.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { type CustomMessage, convertToLlm } from "../src/core/messages.ts";
-import { SessionImages } from "../src/core/session-image.ts";
+import { SessionImages, sessionImageReader } from "../src/core/session-image.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
 
@@ -62,6 +61,20 @@ function sessionImageMessage(data: string) {
 	return { message: entry.message, image };
 }
 
+async function copyDetails<T>(runner: ExtensionRunner, details: T): Promise<T> {
+	const message = {
+		role: "custom",
+		customType: "test",
+		content: "",
+		display: false,
+		details,
+		timestamp: 0,
+	} satisfies CustomMessage<T>;
+	const [copy] = await runner.emitContext([message]);
+	assert(copy.role === "custom");
+	return copy.details as T;
+}
+
 describe("ExtensionRunner.emitContext", () => {
 	it("emitContext_noHandlers_outputEditsLeaveHistoryIntact", async () => {
 		const runner = await createRunner();
@@ -74,133 +87,137 @@ describe("ExtensionRunner.emitContext", () => {
 		expect(original).toEqual(transcript());
 	});
 
-	it("emitContext_sessionImage_keepsIndependentLazyCopy", { skip: process.platform === "win32" }, async () => {
-		const runner = await createRunner();
-		const data = "A".repeat(100_000);
+	it("emitContext_filteredImage_readsSnapshotBeforeHandler", { skip: process.platform === "win32" }, async () => {
+		const filter = vi.fn(() => ({ messages: [] }));
+		const runner = await createRunner((pi) => {
+			pi.on("context", filter);
+		});
 		vi.mocked(readSync).mockClear();
-		const { message, image } = sessionImageMessage(data);
-		const [copy] = await runner.emitContext([message]);
-		assert(copy.role === "user" && typeof copy.content !== "string");
+		const { message, image } = sessionImageMessage("A".repeat(100_000));
+		const descriptor = Object.getOwnPropertyDescriptor(image, "data");
+		assert(descriptor);
+		const reader = sessionImageReader(image, descriptor);
+		assert(reader?.kind === "snapshot");
 		expect(readSync).not.toHaveBeenCalled();
-		const [block] = copy.content;
-		assert(block.type === "image");
-		expect(block.data).toBe(data);
-		expect(readSync).toHaveBeenCalledOnce();
-		block.data = "changed";
+		expect(await runner.emitContext([message])).toEqual([]);
+		expect(readSync).toHaveBeenCalledBefore(filter);
+		const current = Object.getOwnPropertyDescriptor(image, "data");
+		assert(current);
+		expect(sessionImageReader(image, current)).toEqual({ kind: "snapshot", read: reader.read });
+	});
+
+	it("emitContext_snapshotReadFails_rejectsBeforeHandlers", { skip: process.platform === "win32" }, async () => {
+		const handler = vi.fn(() => {});
+		const runner = await createRunner((pi) => {
+			pi.on("context", handler);
+			pi.on("context_with_system", handler);
+		});
+		const data = "A".repeat(100_000);
+		const { message, image } = sessionImageMessage(data);
+		const error = new Error("snapshot read failed");
+		vi.mocked(readSync).mockImplementationOnce(() => {
+			throw error;
+		});
+		await expect(runner.emitContext([message])).rejects.toBe(error);
+		expect(handler).not.toHaveBeenCalled();
 		expect(image.data).toBe(data);
 	});
 
-	it("emitContext_sealedUnreadImage_forwardsTemporaryProxyEditsToPrompt", async () => {
+	it("emitContext_frozenUnreadContent_allowsHandlerToReplaceList", async () => {
 		const data = "A".repeat(100_000);
 		const { message, image } = sessionImageMessage(data);
 		const replacement = { type: "image", mimeType: "image/png", data: "edited" } satisfies typeof image;
+		const fallback = [replacement];
 		const runner = await createRunner((pi) => {
 			pi.on("context", ({ messages: [user] }) => {
 				assert(user.role === "user" && typeof user.content !== "string");
-				Object.seal(user.content);
-				const view = new Proxy(user.content, {});
-				view[0] = replacement;
+				Object.freeze(user.content);
+			});
+			pi.on("context", ({ messages: [user] }) => {
+				assert(user.role === "user" && typeof user.content !== "string");
+				if (!Reflect.set(user.content, 0, replacement)) user.content = fallback;
 			});
 		});
-		vi.mocked(readSync).mockClear();
+		const onError = vi.fn();
+		runner.onError(onError);
 		const prompt = await runner.emitContext([message]);
-		const [user] = prompt;
-		assert(user.role === "user" && typeof user.content !== "string");
-		expect(user.content[0]).toBe(replacement);
-		expect(new Proxy(user.content, {})[0]).toBe(replacement);
-		expect(Array.from(Object.create(user.content))[0]).toBe(replacement);
-		const view = new Proxy(Object.create(user.content), {});
-		const inherited: typeof user.content = Object.create(view);
-		const content = Array.from(inherited);
-		expect(content[0]).toBe(replacement);
-		expect(JSON.parse(JSON.stringify(convertToLlm([{ ...user, content }])))[0].content).toEqual([replacement]);
-		const local = { ...replacement, data: "local" };
-		inherited[0] = local;
-		expect(inherited[0]).toBe(local);
-		expect(user.content[0]).toBe(replacement);
-		expect(JSON.parse(JSON.stringify(convertToLlm(prompt)))[0].content).toEqual([replacement]);
-		const [next] = copyContextMessages(copyContextMessages(prompt));
-		assert(next.role === "user" && typeof next.content !== "string");
-		expect(next.content[0]).toEqual(replacement);
-		expect(next.content[0]).not.toBe(replacement);
-		expect(readSync).not.toHaveBeenCalled();
+		expect(onError).not.toHaveBeenCalled();
+		assert(prompt[0].role === "user");
+		expect(prompt[0].content).toBe(fallback);
+		expect(convertToLlm(prompt)).toEqual([{ ...message, content: [replacement] }]);
 		expect(message.content[0]).toBe(image);
 		expect(image.data).toBe(data);
 	});
 
-	it("emitContext_readOnlyProxy_allowsImageReadsAndSubsequentEdits", async () => {
-		const data = "A".repeat(100_000);
-		const { message, image } = sessionImageMessage(data);
-		const runner = await createRunner((pi) => {
-			pi.on("context", ({ messages: [user] }) => {
-				assert(user.role === "user" && typeof user.content !== "string");
-				const view = new Proxy(user.content, { defineProperty: () => false });
-				const block = view[0];
-				assert(block.type === "image" && block.data === data);
-				block.data = "edited";
-			});
-		});
-		const [user] = await runner.emitContext([message]);
-		assert(user.role === "user" && typeof user.content !== "string" && user.content[0].type === "image");
-		expect(user.content[0].data).toBe("edited");
-		expect(image.data).toBe(data);
-	});
-
-	it("emitContext_readOnlyImageData_keepsBytes", { skip: process.platform === "win32" }, async () => {
-		const runner = await createRunner((pi) => {
-			pi.on("context", ({ messages: [user] }) => {
-				assert(user.role === "user" && typeof user.content !== "string");
-				Object.defineProperty(user.content[0], "data", { writable: false });
-			});
-		});
-		const data = "A".repeat(100_000);
-		const { message } = sessionImageMessage(data);
-		const [copy] = await runner.emitContext([message]);
-		assert(copy.role === "user" && typeof copy.content !== "string" && copy.content[0].type === "image");
-		const image = copy.content[0];
+	it("emitContext_unreadLists_respectsFrozenAndSealedSlots", async () => {
+		const runner = await createRunner();
+		const { image } = sessionImageMessage("A".repeat(100_000));
+		const { sealed, frozen } = await copyDetails(runner, { sealed: [image, image], frozen: [image] });
+		const replacement = { type: "image", mimeType: "image/png", data: "edited" } satisfies typeof image;
+		Object.freeze(frozen);
+		Object.seal(sealed);
+		expect(Reflect.set(frozen, 0, replacement)).toBe(false);
+		const draft: typeof frozen = Object.create(frozen);
+		expect(Reflect.set(draft, 0, replacement)).toBe(false);
 		expect(() => {
-			image.data = "edited";
+			draft[0] = replacement;
 		}).toThrow(TypeError);
-		expect(JSON.parse(JSON.stringify(copy))).toEqual(structuredClone(message));
-		expect(structuredClone(image).data).toBe(data);
+		expect(Object.hasOwn(draft, 0)).toBe(false);
+		const inherited: typeof sealed = Object.create(sealed);
+		inherited[0] = replacement;
+		expect(inherited[0]).toBe(replacement);
+		const readOnly = new Proxy(sealed, { defineProperty: () => false });
+		expect(Reflect.set(readOnly, 0, replacement)).toBe(false);
+		expect(readOnly[0]).toBe(frozen[0]);
+		const view = new Proxy(sealed, {});
+		view[0] = replacement;
+		expect(sealed[0]).toBe(replacement);
+		expect(sealed[1]).toBe(frozen[0]);
+		const getPrototypeOf = vi.fn((): object | null => null);
+		const proxy = new Proxy(Object.create(sealed), { getPrototypeOf });
+		getPrototypeOf.mockReturnValueOnce(proxy);
+		expect(Array.from(Object.create(proxy))[0]).toBe(replacement);
 	});
 
-	it("emitContext_nonconfigurableImageData_editsOnlyPromptData", { skip: process.platform === "win32" }, async () => {
-		const runner = await createRunner((pi) => {
-			pi.on("context", ({ messages: [user] }) => {
-				assert(user.role === "user" && typeof user.content !== "string" && user.content[0].type === "image");
-				Object.defineProperty(user.content[0], "data", { configurable: false });
-				user.content[0].data = "edited";
-			});
-		});
+	it("emitContext_sharedImage_isolatesEditsAcrossRequests", async () => {
 		const data = "A".repeat(100_000);
-		const { message, image } = sessionImageMessage(data);
-		const [copy] = await runner.emitContext([message]);
-		assert(copy.role === "user" && typeof copy.content !== "string" && copy.content[0].type === "image");
-		const edited = copy.content[0];
-		expect(edited.data).toBe("edited");
-		const next = copyDetails(edited);
-		Object.seal(edited).data = "again";
-		expect(edited.data).toBe("again");
-		expect(next.data).toBe("edited");
+		const { image, message } = sessionImageMessage(data);
+		Object.freeze(image);
+		const original = [message, { ...message, content: [image, image] }];
+		const runner = await createRunner();
+		const [first, second] = await runner.emitContext(original);
+		assert(first.role === "user" && typeof first.content !== "string");
+		assert(second.role === "user" && typeof second.content !== "string");
+		const [copy] = first.content;
+		assert(copy.type === "image");
+		expect(copy).not.toBe(image);
+		expect(Object.getOwnPropertyDescriptor(copy, "data")).toEqual({
+			value: data,
+			writable: true,
+			enumerable: true,
+			configurable: true,
+		});
+		expect(second.content[0]).toBe(copy);
+		Object.seal(copy).data = "edited";
+		expect(second.content.splice(0, 1)[0]).toBe(copy);
+		expect(second.content).toMatchObject([{ data: "edited" }]);
 		expect(image.data).toBe(data);
+		expect(await runner.emitContext(original)).toEqual(original);
 	});
 
-	it("emitContext_nonEnumerableImageData_staysHiddenAfterEdit", { skip: process.platform === "win32" }, async () => {
-		const runner = await createRunner((pi) => {
-			pi.on("context", ({ messages: [user] }) => {
-				assert(user.role === "user" && typeof user.content !== "string" && user.content[0].type === "image");
-				Object.defineProperty(user.content[0], "data", { enumerable: false });
-				user.content[0].data = "edited";
-			});
-		});
+	it("emitContext_redefinedImageData_keepsReadOnlyBytesAndOmitsHiddenEdits", async () => {
+		const runner = await createRunner();
 		const data = "A".repeat(100_000);
-		const { message, image } = sessionImageMessage(data);
-		const [copy] = await runner.emitContext([message]);
-		assert(copy.role === "user" && typeof copy.content !== "string" && copy.content[0].type === "image");
-		const edited = copy.content[0];
-		expect(edited.data).toBe("edited");
-		expect(JSON.parse(JSON.stringify(edited))).not.toHaveProperty("data");
+		const { image } = sessionImageMessage(data);
+		const readOnly = await copyDetails(runner, image);
+		Object.defineProperty(readOnly, "data", { writable: false });
+		expect(Reflect.set(readOnly, "data", "blocked")).toBe(false);
+		expect(readOnly.data).toBe(data);
+		const hidden = await copyDetails(runner, readOnly);
+		Object.defineProperty(hidden, "data", { enumerable: false, configurable: false });
+		hidden.data = "edited";
+		expect(hidden.data).toBe("edited");
+		expect(JSON.parse(JSON.stringify(hidden))).not.toHaveProperty("data");
 		expect(image.data).toBe(data);
 	});
 
@@ -235,28 +252,36 @@ describe("ExtensionRunner.emitContext", () => {
 		const next = await createRunner();
 		expect(convertToLlm(await next.emitContext(original))).toEqual(transcript());
 	});
-});
 
-function copyDetails<T>(details: T): T {
-	const message = {
-		role: "custom",
-		customType: "test",
-		content: "",
-		display: false,
-		details,
-		timestamp: 0,
-	} satisfies CustomMessage<T>;
-	return (copyContextMessages([message])[0] as typeof message).details;
-}
+	it("emitContext_historicalDescriptors_isolatesSealedEdits", { skip: process.platform === "win32" }, async () => {
+		const runner = await createRunner();
+		const data = "A".repeat(100_000);
+		const { image } = sessionImageMessage(data);
+		const before = Object.defineProperties({}, Object.getOwnPropertyDescriptors(image)) as typeof image;
+		Object.seal(image).data = "first";
+		const after = Object.defineProperties({}, Object.getOwnPropertyDescriptors(image)) as typeof image;
+		expect(before.data).toBe(data);
+		expect(after.data).toBe("first");
+		image.data = "second";
+		const prompt = await copyDetails(runner, { before, after, image });
+		Object.seal(before).data = "before";
+		after.data = "after";
+		expect(prompt.before.data).toBe(data);
+		expect(prompt.after.data).toBe("first");
+		expect(prompt.image.data).toBe("second");
+		expect(image.data).toBe("second");
+		expect(before.data).toBe("before");
+		expect(after.data).toBe("after");
+	});
 
-describe("copyContextMessages", () => {
-	it("copyContextMessages_frozenSparseGraph_keepsHolesCyclesAndOwnProtoKey", () => {
+	it("emitContext_frozenSparseGraph_keepsHolesCyclesAndOwnProtoKey", async () => {
+		const runner = await createRunner();
 		const shared = { value: 1 };
 		const sparse = Object.assign(new Array<unknown>(5), { extra: shared });
 		sparse[1] = shared;
 		sparse[2] = sparse;
 		const source = Object.freeze({ ["__proto__"]: shared, sparse, [Symbol()]: () => {} });
-		const copy = copyDetails(source);
+		const copy = await copyDetails(runner, source);
 		expect(Object.getPrototypeOf(copy)).toBe(Object.prototype);
 		expect(Object.getOwnPropertyDescriptor(copy, "__proto__")).toMatchObject({ writable: true, value: shared });
 		expect(Object.getOwnPropertySymbols(copy)).toEqual([]);
@@ -268,173 +293,46 @@ describe("copyContextMessages", () => {
 		expect(copy.sparse[1]).not.toBe(shared);
 	});
 
-	it("copyContextMessages_descriptorCopy_isolatesImageEdits", { skip: process.platform === "win32" }, () => {
-		const data = "A".repeat(100_000);
-		const { image } = sessionImageMessage(data);
-		const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(image)) as typeof image;
-		Object.seal(image).data = "source";
-		expect(copy.data).toBe(data);
-		const prompt = copyDetails(copy);
-		expect(JSON.parse(JSON.stringify(copy))).toEqual({ type: "image", mimeType: "image/png", data });
-		expect(structuredClone(copy).data).toBe(data);
-		Object.seal(copy).data = "copy";
-		expect(image.data).toBe("source");
-		expect(copy.data).toBe("copy");
-		expect(prompt.data).toBe(data);
-
-		const untouched = sessionImageMessage(data).image;
-		vi.mocked(readSync).mockClear();
-		const next = copyDetails({ copy, untouched });
-		expect(next.copy.data).toBe("copy");
-		expect(readSync).not.toHaveBeenCalled();
-		expect(next.untouched.data).toBe(data);
-	});
-
-	it("copyContextMessages_nonStringOverride_getterSeesImageBytes", () => {
-		const data = "A".repeat(100_000);
-		const { image } = sessionImageMessage(data);
-		const edited: { data: unknown } = Object.seal(sessionImageMessage(data).image);
-		edited.data = {
-			get bytes() {
-				return image.data;
-			},
-		};
-		const copy = copyDetails({ edited, image });
-		expect(copy.edited.data).toEqual({ bytes: data });
-	});
-
-	it("copyContextMessages_copyAfterSealedEdit_isolatesEdits", { skip: process.platform === "win32" }, () => {
+	it("emitContext_deepImageMetadata_keepsAliasesAcrossCopies", async () => {
+		const runner = await createRunner();
+		type Node = { child?: Node; value?: string };
+		const leaf: Node = Object.create(null);
+		leaf.value = "leaf";
+		let root = leaf;
+		for (let i = 0; i < 512; i++) root = { child: root };
 		const { image } = sessionImageMessage("A".repeat(100_000));
-		Object.seal(image).data = "edited";
-		const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(image)) as typeof image;
-		expect(JSON.parse(JSON.stringify(copy)).data).toBe("edited");
-		image.data = "source";
-		expect(copy.data).toBe("edited");
-		const prompt = copyDetails(copy);
-		copy.data = "copy";
-		expect(prompt.data).toBe("edited");
-		prompt.data = "prompt";
-		expect(image.data).toBe("source");
-		expect(copy.data).toBe("copy");
-		expect(prompt.data).toBe("prompt");
+		const extended = Object.assign(image, { extra: leaf });
+		const dictionary: unknown = runInNewContext("({ value: 1 })");
+		const first = await copyDetails(runner, { root, dictionary, image: extended, alias: [extended] });
+		const copy = await copyDetails(runner, first);
+		let node = copy.root;
+		while (node.child) node = node.child;
+		expect(copy.dictionary).toEqual({ value: 1 });
+		expect(copy.dictionary).not.toBe(dictionary);
+		expect(node).toBe(copy.image.extra);
+		expect(node).not.toBe(leaf);
+		expect(Object.getPrototypeOf(node)).toBe(Object.prototype);
+		expect(copy.alias[0]).toBe(copy.image);
+		expect(copy.image).not.toBe(first.image);
 	});
 
-	it("copyContextMessages_sealedPromptImage_copiesBytesAtDescriptorCopyTime", () => {
-		const data = "A".repeat(100_000);
-		const { image } = sessionImageMessage(data);
-		const prompt = copyDetails(image);
-		const before = Object.defineProperties({}, Object.getOwnPropertyDescriptors(prompt)) as typeof image;
-		Object.seal(prompt).data = "first";
-		const after = Object.defineProperties({}, Object.getOwnPropertyDescriptors(prompt)) as typeof image;
-		prompt.data = "second";
-		expect(before.data).toBe(data);
-		expect(after.data).toBe("first");
-		expect(image.data).toBe(data);
-	});
-
-	it("copyContextMessages_unreadImages_allowsArrayEditsWithoutReadingReplacedBytes", () => {
-		const data = "A".repeat(100_000);
-		const { image } = sessionImageMessage(data);
-		const replacement = { ...image, data: "replacement" };
-		vi.mocked(readSync).mockClear();
-		const blocks = copyDetails([image, image, image, image]);
-		blocks[0] = replacement;
-		Reflect.deleteProperty(blocks, 1);
-		blocks.length = 3;
-		expect(readSync).not.toHaveBeenCalled();
-		expect(blocks.splice(2, 1)[0].data).toBe(data);
-		expect(blocks).toHaveLength(2);
-		expect(blocks[0]).toBe(replacement);
-		expect(Object.hasOwn(blocks, 1)).toBe(false);
-	});
-
-	it("copyContextMessages_sealedReadOnlyProxy_rejectsReplacementAndKeepsAliases", () => {
-		const data = "A".repeat(100_000);
-		const { message, image } = sessionImageMessage(data);
-		const prompt = copyContextMessages([{ ...message, content: [image, image] }]);
-		const [user] = prompt;
-		assert(user.role === "user" && typeof user.content !== "string");
-		const view = new Proxy(Object.seal(user.content), { defineProperty: () => false });
-		vi.mocked(readSync).mockClear();
-		expect(() => {
-			view[0] = { type: "image", mimeType: "image/png", data: "rejected" };
-		}).toThrow(TypeError);
-		expect(readSync).not.toHaveBeenCalled();
-		expect(view[0]).toBe(user.content[1]);
-		expect(user.content[0]).toBe(user.content[1]);
-		expect(JSON.parse(JSON.stringify(convertToLlm(prompt)))[0].content).toEqual([image, image]);
-		expect(image.data).toBe(data);
-	});
-
-	it("copyContextMessages_cyclicProxyPrototype_keepsSealedReplacement", () => {
-		const { image } = sessionImageMessage("A".repeat(100_000));
-		const sealed = Object.seal(copyDetails([image]));
-		const replacement = { type: "image", mimeType: "image/png", data: "edited" } satisfies typeof image;
-		sealed[0] = replacement;
-		const getPrototypeOf = vi.fn((): object | null => null);
-		const view = new Proxy(Object.create(sealed), { getPrototypeOf });
-		getPrototypeOf.mockReturnValueOnce(view);
-		expect(Array.from(Object.create(view))[0]).toBe(replacement);
-	});
-
-	it("copyContextMessages_sealedAndFrozenArrays_preservesReplacementsAndAliases", () => {
-		const data = "A".repeat(100_000);
-		const { image } = sessionImageMessage(data);
-		const { sealed, frozen } = copyDetails({ sealed: [image, image], frozen: [image] });
-		Object.seal(sealed);
-		Object.freeze(frozen);
-		const sealedDraft: typeof sealed = Object.create(sealed);
-		const frozenDraft: typeof frozen = Object.create(frozen);
-		const replacement = { type: "image", mimeType: "image/png", data: "replacement" } satisfies typeof image;
-		vi.mocked(readSync).mockClear();
-		sealedDraft[0] = replacement;
-		expect(sealedDraft[0]).toBe(replacement);
-		expect(() => {
-			frozenDraft[0] = replacement;
-		}).toThrow(TypeError);
-		expect(Object.hasOwn(frozenDraft, 0)).toBe(false);
-		expect(readSync).not.toHaveBeenCalled();
-
-		const original = sealed[0];
-		expect(original).not.toBe(replacement);
-		const copy: (typeof image | undefined)[] = [];
-		Object.defineProperties(copy, Object.getOwnPropertyDescriptors<object>(sealed));
-		expect(copy[0]).toBe(original);
-		const unread: typeof sealed = [];
-		Object.defineProperties(unread, Object.getOwnPropertyDescriptors<object>(copy));
-
-		copy[0] = replacement;
-		expect(copy[0]).toBe(replacement);
-		expect(sealed[0]).toBe(original);
-		copy[0] = undefined;
-		sealed[0] = replacement;
-		expect(copy[0]).toBeUndefined();
-		expect(Array.from(Object.create(copy))[0]).toBeUndefined();
-		expect(Array.from(Object.create(sealed))[0]).toBe(replacement);
-		expect(unread[0]).toBe(original);
-		expect(() => {
-			frozen[0] = replacement;
-		}).toThrow(TypeError);
-		expect(sealed[0]).toBe(replacement);
-		expect(sealed[1]).toBe(frozen[0]);
-
-		const next = copyDetails(copyDetails({ sealed, copy, unread, replacement }));
-		expect(next.sealed[0]).toBe(next.replacement);
-		expect(next.copy[0]).toBeUndefined();
-		expect(next.unread[0]).toBe(next.sealed[1]);
-		frozen[0].data = "prompt";
-		expect(sealed[1].data).toBe("prompt");
-		expect(image.data).toBe(data);
-	});
-
-	it("copyContextMessages_nativeContainers_preservesMapAndBufferAliases", () => {
+	it("emitContext_changedPrototypes_preservesNativeDataAndAliases", async () => {
+		const runner = await createRunner();
 		const key = { id: 1 };
 		const bytes = new Uint8Array([2, 3]);
-		const copy = copyDetails({ key, map: new Map([[key, bytes]]), bytes, buffer: bytes.buffer });
+		const map = new Map([[key, bytes]]);
+		const set = new Set([key]);
+		const buffer = bytes.buffer;
+		Object.setPrototypeOf(map, null);
+		Object.setPrototypeOf(set, runInNewContext("Object.prototype"));
+		Object.setPrototypeOf(bytes, null);
+		const copy = await copyDetails(runner, { key, map, set, bytes, buffer });
 		expect(copy.key).not.toBe(key);
+		expect(copy.set.has(copy.key)).toBe(true);
 		expect(copy.map.get(copy.key)).toBe(copy.bytes);
+		expect(copy.bytes).toStrictEqual(new Uint8Array([2, 3]));
 		expect(copy.bytes.buffer).toBe(copy.buffer);
-		expect(copy.buffer).not.toBe(bytes.buffer);
+		expect(copy.buffer).not.toBe(buffer);
 	});
 
 	type WasmMemory = { readonly buffer: ArrayBufferLike };
@@ -448,34 +346,21 @@ describe("copyContextMessages", () => {
 		};
 	};
 
-	it("copyContextMessages_nativeValuesWithChangedPrototypes_preservesInternalState", () => {
-		const key = { id: 1 };
-		const map = new Map([[key, 1]]);
-		Object.setPrototypeOf(map, null);
-		const copy = copyDetails({ key, map });
-		expect(copy.key).not.toBe(key);
-		expect(copy.map.get(copy.key)).toBe(1);
-		const set = new Set([2]);
-		for (const prototype of [Object.prototype, runInNewContext("Object.prototype")]) {
-			Object.setPrototypeOf(set, prototype);
-			expect(copyDetails(set).has(2)).toBe(true);
-		}
-		const bytes = new Uint8Array([3]);
-		Object.setPrototypeOf(bytes, null);
-		expect(copyDetails(bytes)).toStrictEqual(new Uint8Array([3]));
-
+	it("emitContext_changedModulePrototype_preservesNativeState", async () => {
+		const runner = await createRunner();
 		for (const prototype of [null, Object.prototype]) {
 			const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 			Object.setPrototypeOf(module, prototype);
 			Object.assign(module, { extra: true });
-			const cloned = copyDetails({ nested: [module], alias: module });
+			const cloned = await copyDetails(runner, { nested: [module], alias: module });
 			expect(cloned.alias).not.toBe(module);
 			expect(cloned.nested[0]).toBe(cloned.alias);
 			expect(WebAssembly.Module.exports(cloned.alias)).toEqual([]);
 		}
 	});
 
-	it("copyContextMessages_sharedWasmMemory_matchesNativeBytesAndAliases", () => {
+	it("emitContext_sharedWasmMemory_matchesNativeBytesAndAliases", async () => {
+		const runner = await createRunner();
 		for (const prototype of [WebAssembly.Memory.prototype, null, Object.prototype]) {
 			const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
 			const bytes = new Uint8Array(memory.buffer);
@@ -483,7 +368,7 @@ describe("copyContextMessages", () => {
 			Object.setPrototypeOf(memory, prototype);
 			const details = { memory, alias: memory };
 			const native = structuredClone(details);
-			const copy = copyDetails(details);
+			const copy = await copyDetails(runner, details);
 			expect(copy.memory === copy.alias).toBe(native.memory === native.alias);
 			bytes[1] = 17;
 			for (const key of ["memory", "alias"] as const) {
@@ -494,95 +379,53 @@ describe("copyContextMessages", () => {
 		}
 	});
 
-	it("copyContextMessages_unsharedWasmMemory_throwsAndLeavesImageReadersUsable", () => {
+	it("emitContext_unsharedWasmMemory_rejectsAndLeavesHistoryReadable", async () => {
+		const runner = await createRunner();
 		const data = "A".repeat(100_000);
 		const { image } = sessionImageMessage(data);
 		const error = expect.objectContaining({ name: "DataCloneError" });
 		for (const prototype of [WebAssembly.Memory.prototype, null, Object.prototype]) {
 			const memory = new WebAssembly.Memory({ initial: 1 });
 			Object.setPrototypeOf(memory, prototype);
-			const prompt = copyDetails([image]);
 			expect(() => structuredClone(memory)).toThrow(error);
-			expect(() => copyDetails({ image, prompt, memory })).toThrow(error);
+			await expect(copyDetails(runner, { image, memory })).rejects.toThrow(error);
 			expect(image.data).toBe(data);
-			expect(prompt[0].data).toBe(data);
 		}
 	});
 
-	it("copyContextMessages_getterInMapWithNullPrototype_seesImageBytesDuringNestedCopy", () => {
+	it("emitContext_nestedGetter_readsImageBytesOnceAndPropagatesErrors", async () => {
+		const runner = await createRunner();
 		const data = "A".repeat(100_000);
 		const { image } = sessionImageMessage(data);
-		const prompt = copyDetails([image]);
-		const nested = {
-			get values() {
-				return [image.data, prompt[0].data, copyDetails([image])[0].data];
-			},
-		};
-		const map = new Map([["nested", nested]]);
-		Object.setPrototypeOf(map, null);
-		const copy = copyDetails({ image, prompt, map });
-		expect(copy.map.get("nested")?.values).toEqual([data, data, data]);
-		expect(copy.image.data).toBe(data);
-		expect(copy.prompt[0].data).toBe(data);
-	});
-
-	it("copyContextMessages_extensionGetter_readsOnceAndPropagatesErrors", () => {
-		const read = vi.fn(() => "value");
-		const details = {
-			get field() {
+		const read = vi.fn(() => structuredClone(image).data);
+		const edited: { data: unknown } = Object.seal(sessionImageMessage(data).image);
+		edited.data = {
+			get bytes() {
 				return read();
 			},
-			date: new Date(0),
 		};
-		expect(copyDetails(details)).toEqual({ field: "value", date: new Date(0) });
-		expect(read).toHaveBeenCalledTimes(1);
+		const map = new Map([["edited", edited]]);
+		Object.setPrototypeOf(map, null);
+		const copy = await copyDetails(runner, { image, map });
+		expect(copy.map.get("edited")?.data).toEqual({ bytes: data });
+		expect(copy.image.data).toBe(data);
+		expect(read).toHaveBeenCalledOnce();
 		const error = new Error("extension error");
 		read.mockImplementation(() => {
 			throw error;
 		});
-		expect(() => copyDetails(details)).toThrow(error);
-		expect(read).toHaveBeenCalledTimes(2);
+		await expect(copyDetails(runner, { image, map })).rejects.toBe(error);
 	});
 
-	it("copyContextMessages_unsupportedValues_throwsWithoutInspectingProxies", () => {
+	it("emitContext_unsupportedValues_rejectsWithoutInspectingProxies", async () => {
+		const runner = await createRunner();
 		const trap = vi.fn(() => null);
 		const proxy = new Proxy({}, { getPrototypeOf: trap });
+		const error = expect.objectContaining({ name: "DataCloneError" });
 		for (const value of [proxy, Symbol(), () => {}, new WeakMap()]) {
-			expect(() => copyDetails({ value })).toThrow(expect.objectContaining({ name: "DataCloneError" }));
+			await expect(copyDetails(runner, { value })).rejects.toThrow(error);
 		}
-		expect(copyDetails(Object.create(proxy))).toEqual({});
+		expect(await copyDetails(runner, Object.create(proxy))).toEqual({});
 		expect(trap).not.toHaveBeenCalled();
-	});
-
-	it("copyContextMessages_deepDictionary_keepsExtendedImageLazy", () => {
-		type Node = { child?: Node; value?: string };
-		const leaf: Node = Object.create(null);
-		leaf.value = "leaf";
-		let root = leaf;
-		for (let i = 0; i < 512; i++) root = { child: root };
-		const data = "A".repeat(100_000);
-		const { image } = sessionImageMessage(data);
-		const extended = Object.assign(image, { extra: leaf });
-		const dictionary: unknown = runInNewContext("({ value: 1 })");
-		vi.mocked(readSync).mockClear();
-		const first = copyDetails({ root, dictionary, image: extended, alias: [extended] });
-		const copy = copyDetails(first);
-		expect(copy.dictionary).not.toBe(dictionary);
-		expect(copy.dictionary).toEqual({ value: 1 });
-		expect(readSync).not.toHaveBeenCalled();
-		expect(copy.alias[0]).toBe(copy.image);
-		if (process.platform !== "win32") expect(readSync).toHaveBeenCalledOnce();
-		let node = copy.root;
-		while (node.child) node = node.child;
-		expect(node).toBe(copy.image.extra);
-		expect(node).not.toBe(leaf);
-		expect(Object.getPrototypeOf(node)).toBe(Object.prototype);
-		expect(node.value).toBe("leaf");
-		copy.image.data = "edited";
-		expect(copy.alias[0].data).toBe("edited");
-		const cloned = structuredClone(first);
-		expect(cloned.alias[0]).toBe(cloned.image);
-		expect(cloned.image.data).toBe(data);
-		expect(image.data).toBe(data);
 	});
 });

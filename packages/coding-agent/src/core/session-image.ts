@@ -143,10 +143,6 @@ type ImageReader = { data: ImageData };
 type ImageAccessor = { currentReader(receiver: object): ImageReader; set(value: unknown): void };
 const imageAccessors = new WeakMap<() => unknown, ImageAccessor>();
 
-export type DeferredImage = { read: () => string; placeholder: object };
-const nativeClone = globalThis.structuredClone;
-let deferredImages: ReadonlyMap<object, DeferredImage> | undefined;
-
 function defineImageData(block: object, read: () => string): void {
 	const snapshot = { kind: "snapshot", read } satisfies ImageData;
 	const owner: ImageReader = { data: snapshot };
@@ -161,9 +157,7 @@ function defineImageData(block: object, read: () => string): void {
 	function getImageData(this: object): unknown {
 		const reader = currentReader(this);
 		readers.set(this, reader);
-		if (reader.data.kind === "override") return reader.data.value;
-		const deferred = deferredImages?.get(this);
-		return deferred?.read === reader.data.read ? deferred.placeholder : reader.data.read();
+		return reader.data.kind === "override" ? reader.data.value : reader.data.read();
 	}
 
 	function setImageData(this: object, value: unknown): void {
@@ -193,14 +187,4 @@ export function sessionImageReader(source: object, data: PropertyDescriptor): Im
 	const current = accessor.currentReader(source).data;
 	if (current.kind === "override" && typeof current.value !== "string") return undefined;
 	return current;
-}
-
-export function cloneWithDeferredImages<T>(input: T, images: ReadonlyMap<object, DeferredImage>): T {
-	if (deferredImages) throw new Error("Cannot defer image reads during another copy");
-	deferredImages = images;
-	try {
-		return nativeClone(input);
-	} finally {
-		deferredImages = undefined;
-	}
 }
