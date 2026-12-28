@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { closeSync, fstatSync, openSync, readSync, unlinkSync, writeSync } from "fs";
+import { closeSync, fstatSync, ftruncateSync, openSync, readSync, unlinkSync, writeSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { FileEntry } from "./session-manager.ts";
@@ -7,10 +7,14 @@ import type { FileEntry } from "./session-manager.ts";
 const MIN_IMAGE_LENGTH = 64 * 1024;
 const MAX_OPEN_SNAPSHOTS = 32;
 let openSnapshots = 0;
-const snapshots = new FinalizationRegistry<number>((fd) => {
+const snapshots = new FinalizationRegistry<number>(releaseSnapshot);
+
+function releaseSnapshot(fd: number): void {
 	openSnapshots--;
-	closeSync(fd);
-});
+	try {
+		closeSync(fd);
+	} catch {}
+}
 
 export class SessionImages {
 	private snapshot?: ImageSnapshot;
@@ -37,11 +41,10 @@ export class SessionImages {
 			const blocks = imageContent(detached);
 			if (!blocks) return entry;
 			this.snapshot ??= new ImageSnapshot();
-			for (const [index, data] of images) {
-				defineImageData(blocks[index], this.snapshot.write(data));
-			}
+			this.snapshot.writeEntry(blocks, images);
 			return detached;
 		} catch {
+			this.snapshot = undefined;
 			this.isDisabled = true;
 			return entry;
 		}
@@ -50,34 +53,49 @@ export class SessionImages {
 
 class ImageSnapshot {
 	private readonly fd: number;
-	private offset = 0;
+	private committedLength = 0;
 
 	constructor() {
 		if (openSnapshots >= MAX_OPEN_SNAPSHOTS) throw new Error("Too many session image snapshots");
 		const path = join(tmpdir(), `pi-images-${randomUUID()}`);
 		this.fd = openSync(path, "wx+", 0o600);
+		openSnapshots++;
 		try {
 			unlinkSync(path);
 			if (fstatSync(this.fd).nlink !== 0) throw new Error("Session image snapshot is not private");
-			snapshots.register(this, this.fd);
+			snapshots.register(this, this.fd, this);
 		} catch (error) {
-			closeSync(this.fd);
+			releaseSnapshot(this.fd);
 			throw error;
 		}
-		openSnapshots++;
 	}
 
-	write(data: string): () => string {
-		const encoding = Buffer.byteLength(data) === data.length ? "utf8" : "utf16le";
-		const bytes = Buffer.from(data, encoding);
-		const start = this.offset;
-		for (let n = 0; n < bytes.length; ) {
-			const written = writeSync(this.fd, bytes, n, bytes.length - n, start + n);
-			if (!written) throw new Error("Incomplete session image snapshot");
-			n += written;
+	writeEntry(blocks: object[], images: ReadonlyMap<number, string>): void {
+		let position = this.committedLength;
+		try {
+			for (const [index, data] of images) {
+				const encoding = Buffer.byteLength(data) === data.length ? "utf8" : "utf16le";
+				const bytes = Buffer.from(data, encoding);
+				for (let n = 0; n < bytes.length; ) {
+					const written = writeSync(this.fd, bytes, n, bytes.length - n, position + n);
+					if (!written) throw new Error("Incomplete session image snapshot");
+					n += written;
+				}
+				defineImageData(blocks[index], this.reader(position, bytes.length, encoding));
+				position += bytes.length;
+			}
+			this.committedLength = position;
+		} catch (error) {
+			if (this.committedLength === 0) {
+				snapshots.unregister(this);
+				releaseSnapshot(this.fd);
+			} else {
+				try {
+					ftruncateSync(this.fd, this.committedLength);
+				} catch {}
+			}
+			throw error;
 		}
-		this.offset += bytes.length;
-		return this.reader(start, bytes.length, encoding);
 	}
 
 	private reader(start: number, length: number, encoding: BufferEncoding): () => string {
