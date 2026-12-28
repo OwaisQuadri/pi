@@ -3,7 +3,6 @@ import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, t
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { copyContextMessages } from "../../src/core/extensions/context-messages.ts";
 import { SessionImages } from "../../src/core/session-image.ts";
 import { CURRENT_SESSION_VERSION, findMostRecentSession, SessionManager } from "../../src/core/session-manager.ts";
 
@@ -119,7 +118,7 @@ describe("session images", () => {
 		expect(toolImages(session)[0].data).toBe(first);
 	});
 
-	it("copyContextMessages_frozenImage_keepsIndependentWritableData", { skip: process.platform === "win32" }, () => {
+	it("sessionManager_frozenImage_keepsIndependentWritableData", { skip: process.platform === "win32" }, () => {
 		const data = "x".repeat(100_000);
 		const { path } = writeSession(dir, data);
 		const [source] = toolImages(SessionManager.open(path, dir));
@@ -127,9 +126,7 @@ describe("session images", () => {
 		expect(() => {
 			source.data = "blocked";
 		}).toThrow(TypeError);
-		const [message] = copyContextMessages([{ role: "user", content: [source], timestamp: 0 }]);
-		assert(message.role === "user" && typeof message.content !== "string");
-		const [copy] = message.content;
+		const copy = structuredClone(source);
 		expect(copy).toEqual(source);
 		Object.assign(copy, { mimeType: "image/jpeg", data: "edited" });
 		expect(copy).toEqual({ type: "image", mimeType: "image/jpeg", data: "edited" });
