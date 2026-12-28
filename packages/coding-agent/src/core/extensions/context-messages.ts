@@ -1,64 +1,84 @@
 import * as types from "node:util/types";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { sessionImageReader } from "../session-image.ts";
+import { cloneWithDeferredImages, type DeferredImage, sessionImageReader } from "../session-image.ts";
+
+type ImageSlot = { key: string; valueFor(receiver: object): unknown; set(value: unknown): void };
+type DeferredSlots = Map<object, Set<() => unknown>>;
+const imageSlots = new WeakMap<() => unknown, ImageSlot>();
+const pendingImages = new WeakMap<object, DeferredImage>();
+let deferredSlots: DeferredSlots | undefined;
 
 export function copyContextMessages(messages: AgentMessage[]): AgentMessage[] {
-	return tryCopyPlainMessages(messages) ?? structuredClone(messages);
+	if (deferredSlots) throw new Error("Cannot copy context messages while deferring image reads");
+	const images = new Map<object, DeferredImage>();
+	const slots: DeferredSlots = new Map();
+	if (!collectImages(messages, images, slots) || !images.size) return structuredClone(messages);
+
+	const placeholders = Array.from(images.values(), (image) => image.placeholder);
+	let copy: { messages: AgentMessage[]; placeholders: object[] };
+	deferredSlots = slots;
+	try {
+		copy = cloneWithDeferredImages({ messages, placeholders }, images);
+	} finally {
+		deferredSlots = undefined;
+	}
+
+	const readers = new Map<object, DeferredImage>();
+	let index = 0;
+	for (const { read } of images.values()) {
+		const placeholder = copy.placeholders[index++];
+		readers.set(placeholder, { read, placeholder });
+	}
+	restoreImageSlots(copy.messages, readers);
+	return copy.messages;
 }
 
-type ContextPart = "messages" | "message" | "content" | "usage" | "record" | "extra";
-type ImageSlot = { valueFor(receiver: object): unknown; set(value: unknown): void };
-const imageSlots = new WeakMap<() => unknown, ImageSlot>();
-const pendingImages = new WeakMap<object, () => string>();
-
-function tryCopyPlainMessages(messages: AgentMessage[]): AgentMessage[] | undefined {
-	if (types.isProxy(messages)) return undefined;
-	const result = new Array<AgentMessage>(messages.length);
-	const copies = new Map<object, { target: object; part: ContextPart }>();
-	copies.set(messages, { target: result, part: "messages" });
-
-	for (const [source, { target, part }] of copies) {
+function collectImages(messages: AgentMessage[], images: Map<object, DeferredImage>, slots: DeferredSlots): boolean {
+	const objects = new Set<object>([messages]);
+	for (const source of objects) {
+		if (types.isProxy(source) || types.isMap(source) || types.isSet(source) || types.isNativeError(source))
+			return false;
+		if (!Array.isArray(source) && !isPlainPrototype(source)) return false;
+		const pending = pendingImages.get(source);
+		if (pending) images.set(source, pending);
 		for (const key of Object.keys(source)) {
 			const descriptor = Object.getOwnPropertyDescriptor(source, key);
-			if (!descriptor) return undefined;
-			const isPendingData = key === "data" && pendingImages.has(target);
+			if (!descriptor) return false;
 			let value: unknown = descriptor.value;
-			if (!isPendingData && !Object.hasOwn(descriptor, "value")) {
-				const slot = descriptor.get && imageSlots.get(descriptor.get);
-				if (!slot || descriptor.set !== slot.set) return undefined;
-				value = slot.valueFor(source);
-			}
-			if (typeof value === "symbol" || typeof value === "function") return undefined;
-			if (value !== null && typeof value === "object") {
-				const child = copies.get(value)?.target ?? enqueue(value, source, part, key);
-				if (!child) return undefined;
-				if (pendingImages.has(child)) {
-					defineImageSlot(target, key, child);
+			if (!Object.hasOwn(descriptor, "value")) {
+				if (!descriptor.get) return false;
+				const read = key === "data" && source !== messages && sessionImageReader(source, descriptor);
+				if (read) {
+					images.set(source, { read, placeholder: {} });
 					continue;
 				}
-				value = child;
+				const slot = imageSlots.get(descriptor.get);
+				if (!slot || key !== slot.key || descriptor.set !== slot.set) return false;
+				const getters = slots.get(source);
+				if (getters) getters.add(descriptor.get);
+				else slots.set(source, new Set([descriptor.get]));
+				value = slot.valueFor(source);
 			}
-			Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
+			if (typeof value === "symbol" || typeof value === "function") return false;
+			if (value !== null && typeof value === "object") objects.add(value);
 		}
 	}
-	return result;
+	return true;
+}
 
-	function enqueue(source: object, owner: object, parent: ContextPart, key: string): object | undefined {
-		if (types.isProxy(source)) return undefined;
-		let target: object;
-		let part: ContextPart = "extra";
-		if (Array.isArray(source)) {
-			if (parent === "message" && key === "content") part = "content";
-			target = new Array<unknown>(source.length);
-		} else {
-			part = objectPart(owner, parent, key);
-			if (!isPlainObject(source) || (part === "extra" && isWebAssemblyModule(source))) return undefined;
-			target = {};
-			const read = pendingImages.get(source) ?? sessionImageReader(source);
-			if (read) pendingImages.set(target, read);
+function restoreImageSlots(messages: AgentMessage[], readers: Map<object, DeferredImage>): void {
+	const objects = new Set<object>([messages]);
+	for (const owner of objects) {
+		for (const key of Object.keys(owner)) {
+			const value: unknown = Object.getOwnPropertyDescriptor(owner, key)?.value;
+			if (value === null || typeof value !== "object") continue;
+			if (!Array.isArray(value) && !isPlainPrototype(value)) continue;
+			objects.add(value);
+			const image = readers.get(Object.getOwnPropertyDescriptor(value, "data")?.value);
+			if (!image) continue;
+			pendingImages.set(value, image);
+			defineImageSlot(owner, key, value);
 		}
-		copies.set(source, { target, part });
-		return target;
 	}
 }
 
@@ -79,12 +99,13 @@ function defineImageSlot(target: object, key: string, image: object): void {
 	}
 
 	function get(this: object): unknown {
+		if (deferredSlots?.get(this)?.has(get)) return valueFor(this);
 		const descriptor = Object.getOwnPropertyDescriptor(this, key);
 		const value = valueFor(replacementOwner(this, descriptor));
 		if (value !== null && typeof value === "object") {
-			const read = pendingImages.get(value);
-			if (read) {
-				Object.defineProperty(value, "data", { value: read() });
+			const pending = pendingImages.get(value);
+			if (pending) {
+				Object.defineProperty(value, "data", { value: pending.read() });
 				pendingImages.delete(value);
 			}
 		}
@@ -115,35 +136,11 @@ function defineImageSlot(target: object, key: string, image: object): void {
 		});
 	}
 
-	imageSlots.set(get, { valueFor, set });
+	imageSlots.set(get, { key, valueFor, set });
 	Object.defineProperty(target, key, { get, set, enumerable: true, configurable: true });
 }
 
-function objectPart(owner: object, parent: ContextPart, key: string): ContextPart {
-	if ((parent === "messages" || parent === "content") && /^(0|[1-9]\d*)$/.test(key) && Number(key) < 0xffffffff) {
-		return parent === "messages" ? "message" : "record";
-	}
-	if (parent === "message" && key === "usage") {
-		const role: unknown = Object.getOwnPropertyDescriptor(owner, "role")?.value;
-		if (role === "assistant" || role === "toolResult") return "usage";
-	}
-	if (parent === "usage" && key === "cost") return "record";
-	return "extra";
-}
-
-const { WebAssembly } = globalThis as unknown as { WebAssembly?: { Module: { exports(value: object): unknown[] } } };
-
-function isWebAssemblyModule(source: object): boolean {
-	if (!WebAssembly) return false;
-	try {
-		WebAssembly.Module.exports(source);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-function isPlainObject(source: object): boolean {
+function isPlainPrototype(source: object): boolean {
 	const prototype: object | null = Object.getPrototypeOf(source);
 	if (prototype !== Object.prototype && prototype !== null) {
 		if (types.isProxy(prototype) || Object.getPrototypeOf(prototype) !== null) return false;
@@ -157,25 +154,5 @@ function isPlainObject(source: object): boolean {
 			return false;
 		}
 	}
-	return !(
-		types.isMap(source) ||
-		types.isSet(source) ||
-		types.isAnyArrayBuffer(source) ||
-		types.isArrayBufferView(source) ||
-		types.isDate(source) ||
-		types.isRegExp(source) ||
-		types.isNativeError(source) ||
-		types.isBoxedPrimitive(source) ||
-		types.isArgumentsObject(source) ||
-		types.isWeakMap(source) ||
-		types.isWeakSet(source) ||
-		types.isMapIterator(source) ||
-		types.isSetIterator(source) ||
-		types.isPromise(source) ||
-		types.isGeneratorObject(source) ||
-		types.isModuleNamespaceObject(source) ||
-		types.isExternal(source) ||
-		types.isKeyObject(source) ||
-		types.isCryptoKey(source)
-	);
+	return true;
 }

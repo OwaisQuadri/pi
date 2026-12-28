@@ -8,6 +8,14 @@ On failure, Pi stops writing and keeps this entry and later entries in memory. I
 
 One owner closes the file and releases its slot exactly once. Pi allows at most 32 open snapshots. A close error must not end the session, and retrying could close a different file if the system has reused the file number.
 
+## Copying a prompt
+
+An extension can remove the prototype of a shared `WebAssembly.Memory` object. A copier that checks prototypes can then mistake the memory for an empty object. Pi uses the runtime’s `structuredClone` to copy all messages together so the runtime handles native values, shared references and cycles.
+
+Reading every image before extensions filter history can cause a memory spike. For plain data, only Pi’s image readers for this copy return temporary placeholders. Pi clones the messages and a list of those placeholders in one call. Pi matches the cloned placeholders by object identity, not by text that could also appear in a message. It restores deferred image references only in the copy.
+
+Pi inspects properties without calling getters. If an unfamiliar accessor, proxy or container could run code or hide a reference, Pi uses `structuredClone` without deferral. No extension or nested operation may see a placeholder. Pi limits deferral to the synchronous call and clears it even if the call throws.
+
 ## Editing images
 
 History keeps a reader on `image.data` so displaying text or checking an image’s type does not read the bytes. In a plain prompt copy, Pi instead defers each reference to that image. The first access returns an ordinary image with a writable string. Other references in that prompt share the same image, not the one in history. This lets extensions seal, freeze or redefine image properties without changing history or later requests.

@@ -139,30 +139,37 @@ function isLargeImage(block: unknown): block is { type: "image"; data: string } 
 }
 
 type ImageReader = { read: () => string };
-type ImageAccessor = { readerFor(receiver: object): ImageReader; set(value: string): void };
+type ImageAccessor = { read: () => string; currentReader(receiver: object): ImageReader; set(value: string): void };
 const imageAccessors = new WeakMap<() => unknown, ImageAccessor>();
+
+export type DeferredImage = { read: () => string; placeholder: object };
+const nativeClone = globalThis.structuredClone;
+let deferredImages: ReadonlyMap<object, DeferredImage> | undefined;
 
 function defineImageData(block: object, read: () => string): void {
 	const owner = { read };
 	const readers = new WeakMap([[block, owner]]);
 
-	function readerFor(receiver: object): ImageReader {
+	function currentReader(receiver: object): ImageReader {
 		const reader = readers.get(receiver);
 		if (reader) return reader;
-		const copy = { read: Object.getOwnPropertyDescriptor(receiver, "data")?.configurable ? read : owner.read };
-		readers.set(receiver, copy);
-		return copy;
+		return { read: Object.getOwnPropertyDescriptor(receiver, "data")?.configurable ? read : owner.read };
 	}
 
-	function getImageData(this: object): string {
-		return readerFor(this).read();
+	function getImageData(this: object): string | object {
+		const reader = currentReader(this);
+		readers.set(this, reader);
+		const deferred = deferredImages?.get(this);
+		return deferred?.read === reader.read ? deferred.placeholder : reader.read();
 	}
 
 	function setImageData(this: object, value: string): void {
 		const descriptor = Object.getOwnPropertyDescriptor(this, "data");
 		if (descriptor?.configurable === false) {
 			if (Object.isFrozen(this)) throw new TypeError("Cannot edit frozen image data");
-			readerFor(this).read = () => value;
+			const reader = currentReader(this);
+			reader.read = () => value;
+			readers.set(this, reader);
 			return;
 		}
 		Object.defineProperty(this, "data", {
@@ -173,14 +180,23 @@ function defineImageData(block: object, read: () => string): void {
 		});
 	}
 
-	imageAccessors.set(getImageData, { readerFor, set: setImageData });
+	imageAccessors.set(getImageData, { read, currentReader, set: setImageData });
 	Object.defineProperty(block, "data", { get: getImageData, set: setImageData, configurable: true, enumerable: true });
 }
 
-export function sessionImageReader(source: object): (() => string) | undefined {
-	const data = Object.getOwnPropertyDescriptor(source, "data");
-	if (!data?.enumerable || !data.get) return undefined;
-	const accessor = imageAccessors.get(data.get);
-	if (!accessor || data.set !== accessor.set) return undefined;
-	return accessor.readerFor(source).read;
+export function sessionImageReader(source: object, data: PropertyDescriptor): (() => string) | undefined {
+	const accessor = data.get && imageAccessors.get(data.get);
+	if (!accessor || data.set !== accessor.set || accessor.currentReader(source).read !== accessor.read)
+		return undefined;
+	return accessor.read;
+}
+
+export function cloneWithDeferredImages<T>(input: T, images: ReadonlyMap<object, DeferredImage>): T {
+	if (deferredImages) throw new Error("Cannot defer image reads during another copy");
+	deferredImages = images;
+	try {
+		return nativeClone(input);
+	} finally {
+		deferredImages = undefined;
+	}
 }
