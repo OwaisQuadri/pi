@@ -95,6 +95,19 @@ describe("loadEntriesFromFile", () => {
 		expect(entries).toHaveLength(2);
 	});
 
+	it("loadEntriesFromFile_splitUtf8Across3Reads_preservesBothRecords", () => {
+		const file = join(tempDir, "split-utf8.jsonl");
+		const header = { type: "session", id: "abc" };
+		const prefix = `${JSON.stringify(header)}\r\n{"type":"custom","id":"1","data":"`;
+		const readSize = 1024 * 1024;
+		const padding = "a".repeat(readSize - Buffer.byteLength(prefix) - 1);
+		const data = `${padding}界${"b".repeat(readSize)}`;
+		const next = { type: "session_info", id: "2", name: "after" };
+		writeFileSync(file, `${prefix}${data}"}\r\n${JSON.stringify(next)}\r\n`);
+
+		expect(loadEntriesFromFile(file)).toEqual([header, { type: "custom", id: "1", data }, next]);
+	});
+
 	it("adds a newline after an unterminated valid record", () => {
 		const file = join(tempDir, "unterminated.jsonl");
 		const content =
