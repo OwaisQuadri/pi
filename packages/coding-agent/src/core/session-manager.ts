@@ -632,33 +632,39 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	if (!existsSync(resolvedFilePath)) return [];
 
 	const entries: FileEntry[] = [];
-	let pending = "";
+	const pending: Buffer[] = [];
 	const fd = openSync(resolvedFilePath, "r");
 	try {
-		const decoder = new StringDecoder("utf8");
 		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
 
 		while (true) {
 			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
 			if (bytesRead === 0) break;
 
-			const text = decoder.write(buffer.subarray(0, bytesRead));
-			// Only the new text is scanned, so a line longer than the read buffer is not rescanned per read.
+			const chunk = buffer.subarray(0, bytesRead);
 			let lineStart = 0;
-			let newlineIndex = text.indexOf("\n", lineStart);
-			while (newlineIndex !== -1) {
-				const entry = parseSessionEntryLine(pending + text.slice(lineStart, newlineIndex));
+			while (true) {
+				const newlineIndex = chunk.indexOf(0x0a, lineStart);
+				if (newlineIndex === -1) break;
+				let line: string;
+				if (pending.length === 0) {
+					line = chunk.toString("utf8", lineStart, newlineIndex);
+				} else {
+					pending.push(chunk.subarray(lineStart, newlineIndex));
+					line = Buffer.concat(pending).toString("utf8");
+					pending.length = 0;
+				}
+				const entry = parseSessionEntryLine(line);
 				if (entry) entries.push(entry);
-				pending = "";
 				lineStart = newlineIndex + 1;
-				newlineIndex = text.indexOf("\n", lineStart);
 			}
-			pending += text.slice(lineStart);
+			if (lineStart < bytesRead) pending.push(Buffer.from(chunk.subarray(lineStart)));
 		}
 
-		pending += decoder.end();
-		const finalEntry = parseSessionEntryLine(pending);
-		if (finalEntry) entries.push(finalEntry);
+		if (pending.length > 0) {
+			const finalEntry = parseSessionEntryLine(Buffer.concat(pending).toString("utf8"));
+			if (finalEntry) entries.push(finalEntry);
+		}
 	} finally {
 		closeSync(fd);
 	}
@@ -670,7 +676,7 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 		return [];
 	}
 
-	if (pending) appendFileSync(resolvedFilePath, "\n");
+	if (pending.length > 0) appendFileSync(resolvedFilePath, "\n");
 	return entries;
 }
 
