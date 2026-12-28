@@ -346,6 +346,17 @@ describe("copyContextMessages", () => {
 		expect(copy.buffer).not.toBe(bytes.buffer);
 	});
 
+	type WasmMemory = { readonly buffer: ArrayBufferLike };
+	const { WebAssembly } = globalThis as unknown as {
+		WebAssembly: {
+			Module: { new (moduleBytes: Uint8Array): object; exports(value: object): unknown[] };
+			Memory: {
+				prototype: WasmMemory;
+				new (descriptor: { initial: number; maximum?: number; shared?: boolean }): WasmMemory;
+			};
+		};
+	};
+
 	it("copyContextMessages_nativeValuesWithChangedPrototypes_preservesInternalState", () => {
 		const key = { id: 1 };
 		const map = new Map([[key, 1]]);
@@ -362,9 +373,6 @@ describe("copyContextMessages", () => {
 		Object.setPrototypeOf(bytes, null);
 		expect(copyDetails(bytes)).toStrictEqual(new Uint8Array([3]));
 
-		const { WebAssembly } = globalThis as unknown as {
-			WebAssembly: { Module: { new (moduleBytes: Uint8Array): object; exports(value: object): unknown[] } };
-		};
 		for (const prototype of [null, Object.prototype]) {
 			const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 			Object.setPrototypeOf(module, prototype);
@@ -374,6 +382,57 @@ describe("copyContextMessages", () => {
 			expect(cloned.nested[0]).toBe(cloned.alias);
 			expect(WebAssembly.Module.exports(cloned.alias)).toEqual([]);
 		}
+	});
+
+	it("copyContextMessages_sharedWasmMemory_matchesNativeBytesAndAliases", () => {
+		for (const prototype of [WebAssembly.Memory.prototype, null, Object.prototype]) {
+			const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+			const bytes = new Uint8Array(memory.buffer);
+			bytes[0] = 42;
+			Object.setPrototypeOf(memory, prototype);
+			const details = { memory, alias: memory };
+			const native = structuredClone(details);
+			const copy = copyDetails(details);
+			expect(copy.memory === copy.alias).toBe(native.memory === native.alias);
+			bytes[1] = 17;
+			for (const key of ["memory", "alias"] as const) {
+				expect(copy[key]).not.toBe(memory);
+				expect(copy[key].buffer.byteLength).toBe(native[key].buffer.byteLength);
+				expect(new Uint8Array(copy[key].buffer, 0, 2)).toEqual(new Uint8Array(native[key].buffer, 0, 2));
+			}
+		}
+	});
+
+	it("copyContextMessages_unsharedWasmMemory_throwsAndLeavesImageReadersUsable", () => {
+		const data = "A".repeat(100_000);
+		const { image } = sessionImageMessage(data);
+		const error = expect.objectContaining({ name: "DataCloneError" });
+		for (const prototype of [WebAssembly.Memory.prototype, null, Object.prototype]) {
+			const memory = new WebAssembly.Memory({ initial: 1 });
+			Object.setPrototypeOf(memory, prototype);
+			const prompt = copyDetails([image]);
+			expect(() => structuredClone(memory)).toThrow(error);
+			expect(() => copyDetails({ image, prompt, memory })).toThrow(error);
+			expect(image.data).toBe(data);
+			expect(prompt[0].data).toBe(data);
+		}
+	});
+
+	it("copyContextMessages_getterInMapWithNullPrototype_seesImageBytesDuringNestedCopy", () => {
+		const data = "A".repeat(100_000);
+		const { image } = sessionImageMessage(data);
+		const prompt = copyDetails([image]);
+		const nested = {
+			get values() {
+				return [image.data, prompt[0].data, copyDetails([image])[0].data];
+			},
+		};
+		const map = new Map([["nested", nested]]);
+		Object.setPrototypeOf(map, null);
+		const copy = copyDetails({ image, prompt, map });
+		expect(copy.map.get("nested")?.values).toEqual([data, data, data]);
+		expect(copy.image.data).toBe(data);
+		expect(copy.prompt[0].data).toBe(data);
 	});
 
 	it("copyContextMessages_extensionGetter_readsOnceAndPropagatesErrors", () => {
