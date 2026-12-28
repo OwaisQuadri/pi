@@ -56,6 +56,36 @@ describe("session images", () => {
 		expect(readFileSync(path, "utf8")).toBe(`${JSON.stringify(migrated)}\n${entries}`);
 	});
 
+	it("sessionManager_reopenedEditAndCustomImages_projectsLazyImagesAndPreservesHistory", () => {
+		const session = SessionManager.create(dir, dir);
+		const original = { role: "user" as const, content: "original", timestamp: 1 };
+		const id = session.appendMessage(original);
+		const replacement = { type: "image" as const, mimeType: "image/png", data: "R".repeat(100_000) };
+		const custom = { ...replacement, data: "C".repeat(100_000) };
+		const inline = { ...replacement, data: "I".repeat(100_000) };
+		session.appendContextEdit(id, { content: [replacement] });
+		session.appendCustomMessageEntry("attachment", [custom], true);
+		session.appendMessage({ role: "custom", customType: "inline", content: [inline], display: false, timestamp: 2 });
+		const path = session.getSessionFile();
+		assert(path);
+
+		const reopened = SessionManager.open(path, dir);
+		const { messages } = reopened.buildSessionContext();
+		expect(messages).toMatchObject([
+			{ role: "user", content: [replacement], timestamp: 1 },
+			{ role: "custom", customType: "attachment", content: [custom], display: true },
+			{ role: "custom", customType: "inline", content: [inline], display: false },
+		]);
+		if (process.platform !== "win32") {
+			for (const message of messages) {
+				assert((message.role === "user" || message.role === "custom") && typeof message.content !== "string");
+				expect(Object.getOwnPropertyDescriptor(message.content[0], "data")?.get).toBeDefined();
+			}
+		}
+		expect(reopened.getEntry(id)).toMatchObject({ message: original });
+		expect(JSON.parse(JSON.stringify(reopened.getEntries()))).toEqual(session.getEntries());
+	});
+
 	it("sessionManager_sourceTruncatedAndReplaced_preservesImageBytesAcrossBranchAndReload", () => {
 		const first = "A".repeat(1024 * 1024);
 		const last = `${"B".repeat(100_000)}\n界\ud800`;
@@ -135,7 +165,9 @@ describe("session images", () => {
 				get() {
 					const pending = readdirSync(dir).find((file) => !files.includes(file));
 					assert(pending);
-					expect(JSON.parse(readFileSync(join(dir, pending), "utf8").split("\n")[1])).toEqual(original[0]);
+					const staged = join(dir, pending);
+					if (process.platform !== "win32") expect(statSync(staged).mode & 0o777).toBe(0o600);
+					expect(JSON.parse(readFileSync(staged, "utf8").split("\n")[1])).toEqual(original[0]);
 					expect(findMostRecentSession(dir)).toBe(path);
 					throw error;
 				},

@@ -1016,7 +1016,7 @@ function writeNewSessionFile(file: string, entries: Iterable<FileEntry>): void {
 	const dir = dirname(file);
 	mkdirSync(dir, { recursive: true });
 	const temporary = join(dir, `.pi-session-${randomUUID()}.tmp`);
-	const fd = openSync(temporary, "wx");
+	const fd = openSync(temporary, "wx", 0o600);
 	try {
 		writeSessionEntries(fd, entries);
 		try {
