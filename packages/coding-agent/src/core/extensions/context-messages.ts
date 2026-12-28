@@ -130,13 +130,15 @@ function defineImageSlot(target: object, key: string, image: object): void {
 
 	function set(this: object, value: unknown): void {
 		const descriptor = Object.getOwnPropertyDescriptor(this, key);
+		const owner = descriptor ? this : replacementOwner(this, descriptor);
+		if (
+			!descriptor?.configurable &&
+			Object.isFrozen(owner) &&
+			(!Array.isArray(owner) || !Object.getOwnPropertyDescriptor(owner, "length")?.writable)
+		) {
+			throw new TypeError("Cannot replace a frozen image");
+		}
 		if (descriptor?.configurable === false) {
-			if (
-				Object.isFrozen(this) &&
-				(!Array.isArray(this) || !Object.getOwnPropertyDescriptor(this, "length")?.writable)
-			) {
-				throw new TypeError("Cannot replace a frozen image");
-			}
 			if (types.isProxy(this)) Object.defineProperty(this, key, {});
 			replacements ??= new WeakMap();
 			replacements.set(replacementOwner(this, descriptor), value);

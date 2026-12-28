@@ -383,14 +383,26 @@ describe("copyContextMessages", () => {
 		const { sealed, frozen } = copyDetails({ sealed: [image, image], frozen: [image] });
 		Object.seal(sealed);
 		Object.freeze(frozen);
+		const sealedDraft: typeof sealed = Object.create(sealed);
+		const frozenDraft: typeof frozen = Object.create(frozen);
+		const replacement = { type: "image", mimeType: "image/png", data: "replacement" } satisfies typeof image;
+		vi.mocked(readSync).mockClear();
+		sealedDraft[0] = replacement;
+		expect(sealedDraft[0]).toBe(replacement);
+		expect(() => {
+			frozenDraft[0] = replacement;
+		}).toThrow(TypeError);
+		expect(Object.hasOwn(frozenDraft, 0)).toBe(false);
+		expect(readSync).not.toHaveBeenCalled();
+
 		const original = sealed[0];
+		expect(original).not.toBe(replacement);
 		const copy: (typeof image | undefined)[] = [];
 		Object.defineProperties(copy, Object.getOwnPropertyDescriptors<object>(sealed));
 		expect(copy[0]).toBe(original);
 		const unread: typeof sealed = [];
 		Object.defineProperties(unread, Object.getOwnPropertyDescriptors<object>(copy));
 
-		const replacement = { ...image, data: "replacement" };
 		copy[0] = replacement;
 		expect(copy[0]).toBe(replacement);
 		expect(sealed[0]).toBe(original);
