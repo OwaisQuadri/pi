@@ -109,6 +109,15 @@ describe("ExtensionRunner.emitContext", () => {
 		expect(user.content[0]).toBe(replacement);
 		expect(new Proxy(user.content, {})[0]).toBe(replacement);
 		expect(Array.from(Object.create(user.content))[0]).toBe(replacement);
+		const view = new Proxy(Object.create(user.content), {});
+		const inherited: typeof user.content = Object.create(view);
+		const content = Array.from(inherited);
+		expect(content[0]).toBe(replacement);
+		expect(JSON.parse(JSON.stringify(convertToLlm([{ ...user, content }])))[0].content).toEqual([replacement]);
+		const local = { ...replacement, data: "local" };
+		inherited[0] = local;
+		expect(inherited[0]).toBe(local);
+		expect(user.content[0]).toBe(replacement);
 		expect(JSON.parse(JSON.stringify(convertToLlm(prompt)))[0].content).toEqual([replacement]);
 		const [next] = copyContextMessages(copyContextMessages(prompt));
 		assert(next.role === "user" && typeof next.content !== "string");
@@ -337,6 +346,35 @@ describe("copyContextMessages", () => {
 		expect(blocks).toHaveLength(2);
 		expect(blocks[0]).toBe(replacement);
 		expect(Object.hasOwn(blocks, 1)).toBe(false);
+	});
+
+	it("copyContextMessages_sealedReadOnlyProxy_rejectsReplacementAndKeepsAliases", () => {
+		const data = "A".repeat(100_000);
+		const { message, image } = sessionImageMessage(data);
+		const prompt = copyContextMessages([{ ...message, content: [image, image] }]);
+		const [user] = prompt;
+		assert(user.role === "user" && typeof user.content !== "string");
+		const view = new Proxy(Object.seal(user.content), { defineProperty: () => false });
+		vi.mocked(readSync).mockClear();
+		expect(() => {
+			view[0] = { type: "image", mimeType: "image/png", data: "rejected" };
+		}).toThrow(TypeError);
+		expect(readSync).not.toHaveBeenCalled();
+		expect(view[0]).toBe(user.content[1]);
+		expect(user.content[0]).toBe(user.content[1]);
+		expect(JSON.parse(JSON.stringify(convertToLlm(prompt)))[0].content).toEqual([image, image]);
+		expect(image.data).toBe(data);
+	});
+
+	it("copyContextMessages_cyclicProxyPrototype_keepsSealedReplacement", () => {
+		const { image } = sessionImageMessage("A".repeat(100_000));
+		const sealed = Object.seal(copyDetails([image]));
+		const replacement = { type: "image", mimeType: "image/png", data: "edited" } satisfies typeof image;
+		sealed[0] = replacement;
+		const getPrototypeOf = vi.fn((): object | null => null);
+		const view = new Proxy(Object.create(sealed), { getPrototypeOf });
+		getPrototypeOf.mockReturnValueOnce(view);
+		expect(Array.from(Object.create(view))[0]).toBe(replacement);
 	});
 
 	it("copyContextMessages_sealedAndFrozenArrays_preservesReplacementsAndAliases", () => {
