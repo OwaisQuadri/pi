@@ -90,6 +90,34 @@ describe("ExtensionRunner.emitContext", () => {
 		expect(image.data).toBe(data);
 	});
 
+	it("emitContext_sealedUnreadImage_forwardsTemporaryProxyEditsToPrompt", async () => {
+		const data = "A".repeat(100_000);
+		const { message, image } = sessionImageMessage(data);
+		const replacement = { type: "image", mimeType: "image/png", data: "edited" } satisfies typeof image;
+		const runner = await createRunner((pi) => {
+			pi.on("context", ({ messages: [user] }) => {
+				assert(user.role === "user" && typeof user.content !== "string");
+				Object.seal(user.content);
+				const view = new Proxy(user.content, {});
+				view[0] = replacement;
+			});
+		});
+		vi.mocked(readSync).mockClear();
+		const prompt = await runner.emitContext([message]);
+		const [user] = prompt;
+		assert(user.role === "user" && typeof user.content !== "string");
+		expect(user.content[0]).toBe(replacement);
+		expect(new Proxy(user.content, {})[0]).toBe(replacement);
+		expect(JSON.parse(JSON.stringify(convertToLlm(prompt)))[0].content).toEqual([replacement]);
+		const [next] = copyContextMessages(copyContextMessages(prompt));
+		assert(next.role === "user" && typeof next.content !== "string");
+		expect(next.content[0]).toEqual(replacement);
+		expect(next.content[0]).not.toBe(replacement);
+		expect(readSync).not.toHaveBeenCalled();
+		expect(message.content[0]).toBe(image);
+		expect(image.data).toBe(data);
+	});
+
 	it("emitContext_readOnlyImageData_keepsBytes", { skip: process.platform === "win32" }, async () => {
 		const runner = await createRunner((pi) => {
 			pi.on("context", ({ messages: [user] }) => {
