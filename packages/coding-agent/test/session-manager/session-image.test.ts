@@ -119,28 +119,25 @@ describe("session images", () => {
 		expect(toolImages(session)[0].data).toBe(first);
 	});
 
-	it(
-		"copyContextMessages_frozenImage_keepsIndependentWritableLazyData",
-		{ skip: process.platform === "win32" },
-		() => {
-			const data = "x".repeat(100_000);
-			const { path } = writeSession(dir, data);
-			const [source] = toolImages(SessionManager.open(path, dir));
-			Object.freeze(source);
-			expect(() => {
-				source.data = "blocked";
-			}).toThrow(TypeError);
-			const [message] = copyContextMessages([{ role: "user", content: [source], timestamp: 0 }]);
-			assert(message.role === "user" && typeof message.content !== "string");
-			const [copy] = message.content;
-			expect(Object.getOwnPropertyDescriptor(copy, "data")?.get).toBeDefined();
-			expect(copy).toEqual(source);
-			Object.assign(copy, { mimeType: "image/jpeg", data: "edited" });
-			expect(copy).toEqual({ type: "image", mimeType: "image/jpeg", data: "edited" });
-			expect(source.data).toBe(data);
-			expect(Object.getOwnPropertyDescriptor(copy, "data")?.value).toBe("edited");
-		},
-	);
+	it("copyContextMessages_frozenImage_keepsIndependentWritableData", { skip: process.platform === "win32" }, () => {
+		const data = "x".repeat(100_000);
+		const { path } = writeSession(dir, data);
+		const [source] = toolImages(SessionManager.open(path, dir));
+		Object.freeze(source);
+		expect(() => {
+			source.data = "blocked";
+		}).toThrow(TypeError);
+		const [message] = copyContextMessages([{ role: "user", content: [source], timestamp: 0 }]);
+		assert(message.role === "user" && typeof message.content !== "string");
+		const [copy] = message.content;
+		expect(copy).toEqual(source);
+		Object.assign(copy, { mimeType: "image/jpeg", data: "edited" });
+		expect(copy).toEqual({ type: "image", mimeType: "image/jpeg", data: "edited" });
+		expect(source.data).toBe(data);
+		Object.freeze(copy);
+		expect(() => Object.assign(copy, { data: "blocked" })).toThrow(TypeError);
+		expect(structuredClone(copy)).toEqual({ type: "image", mimeType: "image/jpeg", data: "edited" });
+	});
 
 	it("sessionManager_noTemporaryStorage_keepsOriginalImageData", () => {
 		const data = "y".repeat(100_000);

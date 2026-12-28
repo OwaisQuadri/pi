@@ -1,12 +1,15 @@
 import * as types from "node:util/types";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { copySessionImageData } from "../session-image.ts";
+import { sessionImageReader } from "../session-image.ts";
 
 export function copyContextMessages(messages: AgentMessage[]): AgentMessage[] {
 	return tryCopyPlainMessages(messages) ?? structuredClone(messages);
 }
 
 type ContextPart = "messages" | "message" | "content" | "usage" | "record" | "extra";
+type ImageSlot = { value: unknown; set(value: unknown): void };
+const imageSlots = new WeakMap<() => unknown, ImageSlot>();
+const pendingImages = new WeakMap<object, () => string>();
 
 function tryCopyPlainMessages(messages: AgentMessage[]): AgentMessage[] | undefined {
 	if (types.isProxy(messages)) return undefined;
@@ -18,15 +21,22 @@ function tryCopyPlainMessages(messages: AgentMessage[]): AgentMessage[] | undefi
 		for (const key of Object.keys(source)) {
 			const descriptor = Object.getOwnPropertyDescriptor(source, key);
 			if (!descriptor) return undefined;
-			if (!Object.hasOwn(descriptor, "value")) {
-				if (key === "data" && copySessionImageData(source, target, descriptor)) continue;
-				return undefined;
-			}
+			const isPendingData = key === "data" && pendingImages.has(target);
 			let value: unknown = descriptor.value;
+			if (!isPendingData && !Object.hasOwn(descriptor, "value")) {
+				const slot = descriptor.get && imageSlots.get(descriptor.get);
+				if (!slot || descriptor.set !== slot.set) return undefined;
+				value = slot.value;
+			}
 			if (typeof value === "symbol" || typeof value === "function") return undefined;
 			if (value !== null && typeof value === "object") {
-				value = copies.get(value)?.target ?? enqueue(value, source, part, key);
-				if (value === undefined) return undefined;
+				const child = copies.get(value)?.target ?? enqueue(value, source, part, key);
+				if (!child) return undefined;
+				if (pendingImages.has(child)) {
+					defineImageSlot(target, key, child);
+					continue;
+				}
+				value = child;
 			}
 			Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
 		}
@@ -44,10 +54,50 @@ function tryCopyPlainMessages(messages: AgentMessage[]): AgentMessage[] | undefi
 			part = objectPart(owner, parent, key);
 			if (!isPlainObject(source) || (part === "extra" && isWebAssemblyModule(source))) return undefined;
 			target = {};
+			const read = pendingImages.get(source) ?? sessionImageReader(source);
+			if (read) pendingImages.set(target, read);
 		}
 		copies.set(source, { target, part });
 		return target;
 	}
+}
+
+function defineImageSlot(target: object, key: string, image: object): void {
+	const slot: ImageSlot = { value: image, set };
+
+	function get(this: object): unknown {
+		const value = slot.value;
+		if (value !== null && typeof value === "object") {
+			const read = pendingImages.get(value);
+			if (read) {
+				Object.defineProperty(value, "data", { value: read() });
+				pendingImages.delete(value);
+			}
+		}
+		const descriptor = Object.getOwnPropertyDescriptor(this, key);
+		if (descriptor?.get === get && descriptor.configurable) {
+			Object.defineProperty(this, key, { value, writable: true });
+		}
+		return value;
+	}
+
+	function set(this: object, value: unknown): void {
+		const descriptor = Object.getOwnPropertyDescriptor(this, key);
+		if (descriptor?.configurable === false) {
+			if (Object.isFrozen(this)) throw new TypeError("Cannot replace a frozen image");
+			slot.value = value;
+			return;
+		}
+		Object.defineProperty(this, key, {
+			value,
+			writable: true,
+			configurable: true,
+			enumerable: descriptor?.enumerable ?? true,
+		});
+	}
+
+	imageSlots.set(get, slot);
+	Object.defineProperty(target, key, { get, set, enumerable: true, configurable: true });
 }
 
 function objectPart(owner: object, parent: ContextPart, key: string): ContextPart {

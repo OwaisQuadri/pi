@@ -149,7 +149,7 @@ function defineImageData(block: object, read: () => string): void {
 	function readerFor(receiver: object): ImageReader {
 		const reader = readers.get(receiver);
 		if (reader) return reader;
-		const copy = { read: owner.read };
+		const copy = { read: Object.getOwnPropertyDescriptor(receiver, "data")?.configurable ? read : owner.read };
 		readers.set(receiver, copy);
 		return copy;
 	}
@@ -177,9 +177,10 @@ function defineImageData(block: object, read: () => string): void {
 	Object.defineProperty(block, "data", { get: getImageData, set: setImageData, configurable: true, enumerable: true });
 }
 
-export function copySessionImageData(source: object, target: object, data: PropertyDescriptor): boolean {
-	const accessor = data.get && imageAccessors.get(data.get);
-	if (!accessor || data.set !== accessor.set) return false;
-	defineImageData(target, accessor.readerFor(source).read);
-	return true;
+export function sessionImageReader(source: object): (() => string) | undefined {
+	const data = Object.getOwnPropertyDescriptor(source, "data");
+	if (!data?.enumerable || !data.get) return undefined;
+	const accessor = imageAccessors.get(data.get);
+	if (!accessor || data.set !== accessor.set) return undefined;
+	return accessor.readerFor(source).read;
 }
