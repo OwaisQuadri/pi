@@ -1,7 +1,9 @@
 import { strict as assert } from "node:assert";
+import type * as Fs from "node:fs";
 import { runInNewContext } from "node:vm";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { readSync } from "fs";
 import { describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
@@ -13,6 +15,11 @@ import { type CustomMessage, convertToLlm } from "../src/core/messages.ts";
 import { SessionImages } from "../src/core/session-image.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
+
+vi.mock("fs", async (importOriginal) => {
+	const fs = await importOriginal<typeof Fs>();
+	return { ...fs, readSync: vi.fn(fs.readSync) };
+});
 
 async function createRunner(factory?: ExtensionFactory): Promise<ExtensionRunner> {
 	const runtime = createExtensionRuntime();
@@ -70,12 +77,36 @@ describe("ExtensionRunner.emitContext", () => {
 	it("emitContext_sessionImage_keepsIndependentLazyCopy", { skip: process.platform === "win32" }, async () => {
 		const runner = await createRunner();
 		const data = "A".repeat(100_000);
+		vi.mocked(readSync).mockClear();
 		const { message, image } = sessionImageMessage(data);
 		const [copy] = await runner.emitContext([message]);
-		assert(copy.role === "user" && typeof copy.content !== "string" && copy.content[0].type === "image");
-		expect(Object.getOwnPropertyDescriptor(copy.content[0], "data")?.get).toBeDefined();
-		copy.content[0].data = "changed";
+		assert(copy.role === "user" && typeof copy.content !== "string");
+		expect(readSync).not.toHaveBeenCalled();
+		const [block] = copy.content;
+		assert(block.type === "image");
+		expect(block.data).toBe(data);
+		expect(readSync).toHaveBeenCalledOnce();
+		block.data = "changed";
 		expect(image.data).toBe(data);
+	});
+
+	it("emitContext_readOnlyImageData_keepsBytes", { skip: process.platform === "win32" }, async () => {
+		const runner = await createRunner((pi) => {
+			pi.on("context", ({ messages: [user] }) => {
+				assert(user.role === "user" && typeof user.content !== "string");
+				Object.defineProperty(user.content[0], "data", { writable: false });
+			});
+		});
+		const data = "A".repeat(100_000);
+		const { message } = sessionImageMessage(data);
+		const [copy] = await runner.emitContext([message]);
+		assert(copy.role === "user" && typeof copy.content !== "string" && copy.content[0].type === "image");
+		const image = copy.content[0];
+		expect(() => {
+			image.data = "edited";
+		}).toThrow(TypeError);
+		expect(JSON.parse(JSON.stringify(copy))).toEqual(structuredClone(message));
+		expect(structuredClone(image).data).toBe(data);
 	});
 
 	it("emitContext_nonconfigurableImageData_editsOnlyPromptData", { skip: process.platform === "win32" }, async () => {
@@ -185,10 +216,9 @@ describe("copyContextMessages", () => {
 		const data = "A".repeat(100_000);
 		const { image } = sessionImageMessage(data);
 		const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(image)) as typeof image;
-		const prompt = copyDetails(copy);
-		expect(Object.getOwnPropertyDescriptor(prompt, "data")?.get).toBeDefined();
 		Object.seal(image).data = "source";
 		expect(copy.data).toBe(data);
+		const prompt = copyDetails(copy);
 		expect(JSON.parse(JSON.stringify(copy))).toEqual({ type: "image", mimeType: "image/png", data });
 		expect(structuredClone(copy).data).toBe(data);
 		Object.seal(copy).data = "copy";
@@ -211,6 +241,53 @@ describe("copyContextMessages", () => {
 		expect(image.data).toBe("source");
 		expect(copy.data).toBe("copy");
 		expect(prompt.data).toBe("prompt");
+	});
+
+	it("copyContextMessages_sealedPromptImage_copiesBytesAtDescriptorCopyTime", () => {
+		const data = "A".repeat(100_000);
+		const { image } = sessionImageMessage(data);
+		const prompt = copyDetails(image);
+		const before = Object.defineProperties({}, Object.getOwnPropertyDescriptors(prompt)) as typeof image;
+		Object.seal(prompt).data = "first";
+		const after = Object.defineProperties({}, Object.getOwnPropertyDescriptors(prompt)) as typeof image;
+		prompt.data = "second";
+		expect(before.data).toBe(data);
+		expect(after.data).toBe("first");
+		expect(image.data).toBe(data);
+	});
+
+	it("copyContextMessages_unreadImages_allowsArrayEditsWithoutReadingReplacedBytes", () => {
+		const data = "A".repeat(100_000);
+		const { image } = sessionImageMessage(data);
+		const replacement = { ...image, data: "replacement" };
+		vi.mocked(readSync).mockClear();
+		const blocks = copyDetails([image, image, image, image]);
+		blocks[0] = replacement;
+		Reflect.deleteProperty(blocks, 1);
+		blocks.length = 3;
+		expect(readSync).not.toHaveBeenCalled();
+		expect(blocks.splice(2, 1)[0].data).toBe(data);
+		expect(blocks).toHaveLength(2);
+		expect(blocks[0]).toBe(replacement);
+		expect(Object.hasOwn(blocks, 1)).toBe(false);
+	});
+
+	it("copyContextMessages_sealedAndFrozenArrays_preservesReplacementsAndAliases", () => {
+		const data = "A".repeat(100_000);
+		const { image } = sessionImageMessage(data);
+		const { sealed, frozen } = copyDetails({ sealed: [image, image], frozen: [image] });
+		Object.seal(sealed);
+		Object.freeze(frozen);
+		const replacement = { ...image, data: "replacement" };
+		sealed[0] = replacement;
+		expect(() => {
+			frozen[0] = replacement;
+		}).toThrow(TypeError);
+		expect(sealed[0]).toBe(replacement);
+		expect(sealed[1]).toBe(frozen[0]);
+		frozen[0].data = "prompt";
+		expect(sealed[1].data).toBe("prompt");
+		expect(image.data).toBe(data);
 	});
 
 	it("copyContextMessages_nativeContainers_preservesMapAndBufferAliases", () => {
@@ -291,12 +368,14 @@ describe("copyContextMessages", () => {
 		const { image } = sessionImageMessage(data);
 		const extended = Object.assign(image, { extra: leaf });
 		const dictionary: unknown = runInNewContext("({ value: 1 })");
-		const copy = copyDetails({ root, dictionary, image: extended });
+		vi.mocked(readSync).mockClear();
+		const first = copyDetails({ root, dictionary, image: extended, alias: [extended] });
+		const copy = copyDetails(first);
 		expect(copy.dictionary).not.toBe(dictionary);
 		expect(copy.dictionary).toEqual({ value: 1 });
-		if (process.platform !== "win32") {
-			expect(Object.getOwnPropertyDescriptor(copy.image, "data")?.get).toBeDefined();
-		}
+		expect(readSync).not.toHaveBeenCalled();
+		expect(copy.alias[0]).toBe(copy.image);
+		if (process.platform !== "win32") expect(readSync).toHaveBeenCalledOnce();
 		let node = copy.root;
 		while (node.child) node = node.child;
 		expect(node).toBe(copy.image.extra);
@@ -304,6 +383,10 @@ describe("copyContextMessages", () => {
 		expect(Object.getPrototypeOf(node)).toBe(Object.prototype);
 		expect(node.value).toBe("leaf");
 		copy.image.data = "edited";
+		expect(copy.alias[0].data).toBe("edited");
+		const cloned = structuredClone(first);
+		expect(cloned.alias[0]).toBe(cloned.image);
+		expect(cloned.image.data).toBe(data);
 		expect(image.data).toBe(data);
 	});
 });
