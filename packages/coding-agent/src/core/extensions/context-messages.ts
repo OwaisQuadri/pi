@@ -94,12 +94,17 @@ function defineImageSlot(target: object, key: string, image: object): void {
 	}
 
 	function replacementOwner(receiver: object, descriptor: PropertyDescriptor | undefined): object {
+		let visitedProxies: Set<object> | undefined;
 		while (!descriptor) {
+			if (types.isProxy(receiver)) {
+				visitedProxies ??= new Set();
+				if (visitedProxies.has(receiver)) return target;
+				visitedProxies.add(receiver);
+			}
 			const parent: object | null = Object.getPrototypeOf(receiver);
 			if (!parent) break;
 			receiver = parent;
 			descriptor = Object.getOwnPropertyDescriptor(receiver, key);
-			if (types.isProxy(receiver)) break;
 		}
 		if (!isSealedSlot(descriptor) || !types.isProxy(receiver)) return receiver;
 		return isSealedSlot(Object.getOwnPropertyDescriptor(target, key)) ? target : receiver;
@@ -132,6 +137,7 @@ function defineImageSlot(target: object, key: string, image: object): void {
 			) {
 				throw new TypeError("Cannot replace a frozen image");
 			}
+			if (types.isProxy(this)) Object.defineProperty(this, key, {});
 			replacements ??= new WeakMap();
 			replacements.set(replacementOwner(this, descriptor), value);
 			return;
