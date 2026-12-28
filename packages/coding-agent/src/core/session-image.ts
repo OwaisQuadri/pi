@@ -120,30 +120,42 @@ function isLargeImage(block: unknown): block is { type: "image"; data: string } 
 	);
 }
 
-const imageReaders = new WeakMap<() => unknown, () => string>();
-const imageOverrides = new WeakMap<object, () => string>();
+type ImageReader = { read: () => string };
+type ImageAccessor = { readerFor(receiver: object): ImageReader; set(value: string): void };
+const imageAccessors = new WeakMap<() => unknown, ImageAccessor>();
 
 function defineImageData(block: object, read: () => string): void {
-	function getImageData(this: object): string {
-		return (imageOverrides.get(this) ?? read)();
+	const owner = { read };
+	const readers = new WeakMap([[block, owner]]);
+
+	function readerFor(receiver: object): ImageReader {
+		const reader = readers.get(receiver);
+		if (reader) return reader;
+		const copy = { read: owner.read };
+		readers.set(receiver, copy);
+		return copy;
 	}
-	imageReaders.set(getImageData, read);
+
+	function getImageData(this: object): string {
+		return readerFor(this).read();
+	}
+
+	function setImageData(this: object, value: string): void {
+		if (Object.getOwnPropertyDescriptor(this, "data")?.configurable === false) {
+			if (Object.isFrozen(this)) throw new TypeError("Cannot edit frozen image data");
+			readerFor(this).read = () => value;
+			return;
+		}
+		Object.defineProperty(this, "data", { value, writable: true, configurable: true, enumerable: true });
+	}
+
+	imageAccessors.set(getImageData, { readerFor, set: setImageData });
 	Object.defineProperty(block, "data", { get: getImageData, set: setImageData, configurable: true, enumerable: true });
 }
 
-function setImageData(this: object, value: string): void {
-	if (Object.getOwnPropertyDescriptor(this, "data")?.configurable === false) {
-		if (Object.isFrozen(this)) throw new TypeError("Cannot edit frozen image data");
-		imageOverrides.set(this, () => value);
-		return;
-	}
-	Object.defineProperty(this, "data", { value, writable: true, configurable: true, enumerable: true });
-}
-
 export function copySessionImageData(source: object, target: object, data: PropertyDescriptor): boolean {
-	if (!data.get || data.set !== setImageData) return false;
-	const read = imageReaders.get(data.get);
-	if (!read) return false;
-	defineImageData(target, imageOverrides.get(source) ?? read);
+	const accessor = data.get && imageAccessors.get(data.get);
+	if (!accessor || data.set !== accessor.set) return false;
+	defineImageData(target, accessor.readerFor(source).read);
 	return true;
 }

@@ -75,8 +75,19 @@ function isWebAssemblyModule(source: object): boolean {
 }
 
 function isPlainObject(source: object): boolean {
-	const prototype = Object.getPrototypeOf(source);
-	if (prototype !== Object.prototype && prototype !== null) return false;
+	const prototype: object | null = Object.getPrototypeOf(source);
+	if (prototype !== Object.prototype && prototype !== null) {
+		if (types.isProxy(prototype) || Object.getPrototypeOf(prototype) !== null) return false;
+		const objectConstructor: unknown = Object.getOwnPropertyDescriptor(prototype, "constructor")?.value;
+		if (
+			typeof objectConstructor !== "function" ||
+			types.isProxy(objectConstructor) ||
+			Object.getOwnPropertyDescriptor(objectConstructor, "prototype")?.value !== prototype ||
+			Function.prototype.toString.call(objectConstructor) !== Function.prototype.toString.call(Object)
+		) {
+			return false;
+		}
+	}
 	return !(
 		types.isMap(source) ||
 		types.isSet(source) ||

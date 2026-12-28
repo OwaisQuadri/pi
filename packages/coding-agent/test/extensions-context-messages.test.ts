@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { runInNewContext } from "node:vm";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
@@ -178,6 +179,22 @@ describe("copyContextMessages", () => {
 		expect(prompt.data).toBe(data);
 	});
 
+	it("copyContextMessages_copyAfterSealedEdit_isolatesEdits", { skip: process.platform === "win32" }, () => {
+		const { image } = sessionImageMessage("A".repeat(100_000));
+		Object.seal(image).data = "edited";
+		const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(image)) as typeof image;
+		expect(JSON.parse(JSON.stringify(copy)).data).toBe("edited");
+		image.data = "source";
+		expect(copy.data).toBe("edited");
+		const prompt = copyDetails(copy);
+		copy.data = "copy";
+		expect(prompt.data).toBe("edited");
+		prompt.data = "prompt";
+		expect(image.data).toBe("source");
+		expect(copy.data).toBe("copy");
+		expect(prompt.data).toBe("prompt");
+	});
+
 	it("copyContextMessages_nativeContainers_preservesMapAndBufferAliases", () => {
 		const key = { id: 1 };
 		const bytes = new Uint8Array([2, 3]);
@@ -196,8 +213,10 @@ describe("copyContextMessages", () => {
 		expect(copy.key).not.toBe(key);
 		expect(copy.map.get(copy.key)).toBe(1);
 		const set = new Set([2]);
-		Object.setPrototypeOf(set, Object.prototype);
-		expect(copyDetails(set).has(2)).toBe(true);
+		for (const prototype of [Object.prototype, runInNewContext("Object.prototype")]) {
+			Object.setPrototypeOf(set, prototype);
+			expect(copyDetails(set).has(2)).toBe(true);
+		}
 		const bytes = new Uint8Array([3]);
 		Object.setPrototypeOf(bytes, null);
 		expect(copyDetails(bytes)).toStrictEqual(new Uint8Array([3]));
@@ -240,6 +259,7 @@ describe("copyContextMessages", () => {
 		for (const value of [proxy, Symbol(), () => {}, new WeakMap()]) {
 			expect(() => copyDetails({ value })).toThrow(expect.objectContaining({ name: "DataCloneError" }));
 		}
+		expect(copyDetails(Object.create(proxy))).toEqual({});
 		expect(trap).not.toHaveBeenCalled();
 	});
 
@@ -252,7 +272,10 @@ describe("copyContextMessages", () => {
 		const data = "A".repeat(100_000);
 		const { image } = sessionImageMessage(data);
 		const extended = Object.assign(image, { extra: leaf });
-		const copy = copyDetails({ root, image: extended });
+		const dictionary: unknown = runInNewContext("({ value: 1 })");
+		const copy = copyDetails({ root, dictionary, image: extended });
+		expect(copy.dictionary).not.toBe(dictionary);
+		expect(copy.dictionary).toEqual({ value: 1 });
 		if (process.platform !== "win32") {
 			expect(Object.getOwnPropertyDescriptor(copy.image, "data")?.get).toBeDefined();
 		}
