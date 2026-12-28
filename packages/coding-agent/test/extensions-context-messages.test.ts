@@ -99,6 +99,24 @@ describe("ExtensionRunner.emitContext", () => {
 		expect(image.data).toBe(data);
 	});
 
+	it("emitContext_nonEnumerableImageData_staysHiddenAfterEdit", { skip: process.platform === "win32" }, async () => {
+		const runner = await createRunner((pi) => {
+			pi.on("context", ({ messages: [user] }) => {
+				assert(user.role === "user" && typeof user.content !== "string" && user.content[0].type === "image");
+				Object.defineProperty(user.content[0], "data", { enumerable: false });
+				user.content[0].data = "edited";
+			});
+		});
+		const data = "A".repeat(100_000);
+		const { message, image } = sessionImageMessage(data);
+		const [copy] = await runner.emitContext([message]);
+		assert(copy.role === "user" && typeof copy.content !== "string" && copy.content[0].type === "image");
+		const edited = copy.content[0];
+		expect(edited.data).toBe("edited");
+		expect(JSON.parse(JSON.stringify(edited))).not.toHaveProperty("data");
+		expect(image.data).toBe(data);
+	});
+
 	it("emitContext_multipleHandlers_sharesEditsOnlyWithinPrompt", async () => {
 		const runner = await createRunner((pi) => {
 			pi.on("context", ({ messages: [user, assistant] }) => {

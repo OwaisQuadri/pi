@@ -159,12 +159,18 @@ function defineImageData(block: object, read: () => string): void {
 	}
 
 	function setImageData(this: object, value: string): void {
-		if (Object.getOwnPropertyDescriptor(this, "data")?.configurable === false) {
+		const descriptor = Object.getOwnPropertyDescriptor(this, "data");
+		if (descriptor?.configurable === false) {
 			if (Object.isFrozen(this)) throw new TypeError("Cannot edit frozen image data");
 			readerFor(this).read = () => value;
 			return;
 		}
-		Object.defineProperty(this, "data", { value, writable: true, configurable: true, enumerable: true });
+		Object.defineProperty(this, "data", {
+			value,
+			writable: true,
+			configurable: true,
+			enumerable: descriptor?.enumerable ?? true,
+		});
 	}
 
 	imageAccessors.set(getImageData, { readerFor, set: setImageData });
