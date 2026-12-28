@@ -278,13 +278,31 @@ describe("copyContextMessages", () => {
 		const { sealed, frozen } = copyDetails({ sealed: [image, image], frozen: [image] });
 		Object.seal(sealed);
 		Object.freeze(frozen);
+		const original = sealed[0];
+		const copy: (typeof image | undefined)[] = [];
+		Object.defineProperties(copy, Object.getOwnPropertyDescriptors<object>(sealed));
+		expect(copy[0]).toBe(original);
+		const unread: typeof sealed = [];
+		Object.defineProperties(unread, Object.getOwnPropertyDescriptors<object>(copy));
+
 		const replacement = { ...image, data: "replacement" };
+		copy[0] = replacement;
+		expect(copy[0]).toBe(replacement);
+		expect(sealed[0]).toBe(original);
+		copy[0] = undefined;
 		sealed[0] = replacement;
+		expect(copy[0]).toBeUndefined();
+		expect(unread[0]).toBe(original);
 		expect(() => {
 			frozen[0] = replacement;
 		}).toThrow(TypeError);
 		expect(sealed[0]).toBe(replacement);
 		expect(sealed[1]).toBe(frozen[0]);
+
+		const next = copyDetails(copyDetails({ sealed, copy, unread, replacement }));
+		expect(next.sealed[0]).toBe(next.replacement);
+		expect(next.copy[0]).toBeUndefined();
+		expect(next.unread[0]).toBe(next.sealed[1]);
 		frozen[0].data = "prompt";
 		expect(sealed[1].data).toBe("prompt");
 		expect(image.data).toBe(data);

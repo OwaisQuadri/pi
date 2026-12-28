@@ -7,7 +7,7 @@ export function copyContextMessages(messages: AgentMessage[]): AgentMessage[] {
 }
 
 type ContextPart = "messages" | "message" | "content" | "usage" | "record" | "extra";
-type ImageSlot = { value: unknown; set(value: unknown): void };
+type ImageSlot = { valueFor(receiver: object): unknown; set(value: unknown): void };
 const imageSlots = new WeakMap<() => unknown, ImageSlot>();
 const pendingImages = new WeakMap<object, () => string>();
 
@@ -26,7 +26,7 @@ function tryCopyPlainMessages(messages: AgentMessage[]): AgentMessage[] | undefi
 			if (!isPendingData && !Object.hasOwn(descriptor, "value")) {
 				const slot = descriptor.get && imageSlots.get(descriptor.get);
 				if (!slot || descriptor.set !== slot.set) return undefined;
-				value = slot.value;
+				value = slot.valueFor(source);
 			}
 			if (typeof value === "symbol" || typeof value === "function") return undefined;
 			if (value !== null && typeof value === "object") {
@@ -63,10 +63,14 @@ function tryCopyPlainMessages(messages: AgentMessage[]): AgentMessage[] | undefi
 }
 
 function defineImageSlot(target: object, key: string, image: object): void {
-	const slot: ImageSlot = { value: image, set };
+	let replacements: WeakMap<object, unknown> | undefined;
+
+	function valueFor(receiver: object): unknown {
+		return replacements?.has(receiver) ? replacements.get(receiver) : image;
+	}
 
 	function get(this: object): unknown {
-		const value = slot.value;
+		const value = valueFor(this);
 		if (value !== null && typeof value === "object") {
 			const read = pendingImages.get(value);
 			if (read) {
@@ -90,7 +94,8 @@ function defineImageSlot(target: object, key: string, image: object): void {
 			) {
 				throw new TypeError("Cannot replace a frozen image");
 			}
-			slot.value = value;
+			replacements ??= new WeakMap();
+			replacements.set(this, value);
 			return;
 		}
 		Object.defineProperty(this, key, {
@@ -101,7 +106,7 @@ function defineImageSlot(target: object, key: string, image: object): void {
 		});
 	}
 
-	imageSlots.set(get, slot);
+	imageSlots.set(get, { valueFor, set });
 	Object.defineProperty(target, key, { get, set, enumerable: true, configurable: true });
 }
 
