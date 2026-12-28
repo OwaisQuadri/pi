@@ -120,33 +120,30 @@ function isLargeImage(block: unknown): block is { type: "image"; data: string } 
 	);
 }
 
-const imageReaders = new WeakMap<object, () => string>();
+const imageReaders = new WeakMap<() => unknown, () => string>();
+const imageOverrides = new WeakMap<object, () => string>();
 
 function defineImageData(block: object, read: () => string): void {
+	function getImageData(this: object): string {
+		return (imageOverrides.get(this) ?? read)();
+	}
+	imageReaders.set(getImageData, read);
 	Object.defineProperty(block, "data", { get: getImageData, set: setImageData, configurable: true, enumerable: true });
-	imageReaders.set(block, read);
-}
-
-function getImageData(this: object): string {
-	const read = imageReaders.get(this);
-	if (!read) throw new TypeError("Invalid session image receiver");
-	return read();
 }
 
 function setImageData(this: object, value: string): void {
 	if (Object.getOwnPropertyDescriptor(this, "data")?.configurable === false) {
 		if (Object.isFrozen(this)) throw new TypeError("Cannot edit frozen image data");
-		imageReaders.set(this, () => value);
+		imageOverrides.set(this, () => value);
 		return;
 	}
 	Object.defineProperty(this, "data", { value, writable: true, configurable: true, enumerable: true });
-	imageReaders.delete(this);
 }
 
 export function copySessionImageData(source: object, target: object, data: PropertyDescriptor): boolean {
-	if (data.get !== getImageData || data.set !== setImageData) return false;
-	const read = imageReaders.get(source);
+	if (!data.get || data.set !== setImageData) return false;
+	const read = imageReaders.get(data.get);
 	if (!read) return false;
-	defineImageData(target, read);
+	defineImageData(target, imageOverrides.get(source) ?? read);
 	return true;
 }

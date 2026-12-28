@@ -162,6 +162,22 @@ describe("copyContextMessages", () => {
 		expect(copy.sparse[1]).not.toBe(shared);
 	});
 
+	it("copyContextMessages_descriptorCopy_isolatesImageEdits", { skip: process.platform === "win32" }, () => {
+		const data = "A".repeat(100_000);
+		const { image } = sessionImageMessage(data);
+		const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(image)) as typeof image;
+		const prompt = copyDetails(copy);
+		expect(Object.getOwnPropertyDescriptor(prompt, "data")?.get).toBeDefined();
+		Object.seal(image).data = "source";
+		expect(copy.data).toBe(data);
+		expect(JSON.parse(JSON.stringify(copy))).toEqual({ type: "image", mimeType: "image/png", data });
+		expect(structuredClone(copy).data).toBe(data);
+		Object.seal(copy).data = "copy";
+		expect(image.data).toBe("source");
+		expect(copy.data).toBe("copy");
+		expect(prompt.data).toBe(data);
+	});
+
 	it("copyContextMessages_nativeContainers_preservesMapAndBufferAliases", () => {
 		const key = { id: 1 };
 		const bytes = new Uint8Array([2, 3]);
@@ -185,6 +201,19 @@ describe("copyContextMessages", () => {
 		const bytes = new Uint8Array([3]);
 		Object.setPrototypeOf(bytes, null);
 		expect(copyDetails(bytes)).toStrictEqual(new Uint8Array([3]));
+
+		const { WebAssembly } = globalThis as unknown as {
+			WebAssembly: { Module: { new (moduleBytes: Uint8Array): object; exports(value: object): unknown[] } };
+		};
+		for (const prototype of [null, Object.prototype]) {
+			const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+			Object.setPrototypeOf(module, prototype);
+			Object.assign(module, { extra: true });
+			const cloned = copyDetails({ nested: [module], alias: module });
+			expect(cloned.alias).not.toBe(module);
+			expect(cloned.nested[0]).toBe(cloned.alias);
+			expect(WebAssembly.Module.exports(cloned.alias)).toEqual([]);
+		}
 	});
 
 	it("copyContextMessages_extensionGetter_readsOnceAndPropagatesErrors", () => {

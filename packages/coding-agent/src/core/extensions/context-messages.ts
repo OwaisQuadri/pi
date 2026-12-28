@@ -6,12 +6,15 @@ export function copyContextMessages(messages: AgentMessage[]): AgentMessage[] {
 	return tryCopyPlainMessages(messages) ?? structuredClone(messages);
 }
 
+type ContextPart = "messages" | "message" | "content" | "usage" | "record" | "extra";
+
 function tryCopyPlainMessages(messages: AgentMessage[]): AgentMessage[] | undefined {
 	if (types.isProxy(messages)) return undefined;
 	const result = new Array<AgentMessage>(messages.length);
-	const copies = new Map<object, object>([[messages, result]]);
+	const copies = new Map<object, { target: object; part: ContextPart }>();
+	copies.set(messages, { target: result, part: "messages" });
 
-	for (const [source, target] of copies) {
+	for (const [source, { target, part }] of copies) {
 		for (const key of Object.keys(source)) {
 			const descriptor = Object.getOwnPropertyDescriptor(source, key);
 			if (!descriptor) return undefined;
@@ -22,7 +25,7 @@ function tryCopyPlainMessages(messages: AgentMessage[]): AgentMessage[] | undefi
 			let value: unknown = descriptor.value;
 			if (typeof value === "symbol" || typeof value === "function") return undefined;
 			if (value !== null && typeof value === "object") {
-				value = copies.get(value) ?? enqueue(value);
+				value = copies.get(value)?.target ?? enqueue(value, source, part, key);
 				if (value === undefined) return undefined;
 			}
 			Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
@@ -30,17 +33,44 @@ function tryCopyPlainMessages(messages: AgentMessage[]): AgentMessage[] | undefi
 	}
 	return result;
 
-	function enqueue(source: object): object | undefined {
+	function enqueue(source: object, owner: object, parent: ContextPart, key: string): object | undefined {
 		if (types.isProxy(source)) return undefined;
 		let target: object;
+		let part: ContextPart = "extra";
 		if (Array.isArray(source)) {
+			if (parent === "message" && key === "content") part = "content";
 			target = new Array<unknown>(source.length);
 		} else {
-			if (!isPlainObject(source)) return undefined;
+			part = objectPart(owner, parent, key);
+			if (!isPlainObject(source) || (part === "extra" && isWebAssemblyModule(source))) return undefined;
 			target = {};
 		}
-		copies.set(source, target);
+		copies.set(source, { target, part });
 		return target;
+	}
+}
+
+function objectPart(owner: object, parent: ContextPart, key: string): ContextPart {
+	if ((parent === "messages" || parent === "content") && /^(0|[1-9]\d*)$/.test(key) && Number(key) < 0xffffffff) {
+		return parent === "messages" ? "message" : "record";
+	}
+	if (parent === "message" && key === "usage") {
+		const role: unknown = Object.getOwnPropertyDescriptor(owner, "role")?.value;
+		if (role === "assistant" || role === "toolResult") return "usage";
+	}
+	if (parent === "usage" && key === "cost") return "record";
+	return "extra";
+}
+
+const { WebAssembly } = globalThis as unknown as { WebAssembly?: { Module: { exports(value: object): unknown[] } } };
+
+function isWebAssemblyModule(source: object): boolean {
+	if (!WebAssembly) return false;
+	try {
+		WebAssembly.Module.exports(source);
+		return true;
+	} catch {
+		return false;
 	}
 }
 
