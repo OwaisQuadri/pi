@@ -5,6 +5,7 @@ import {
 	renderChildLines,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
+	VERTICAL_REGIONS,
 } from "../tui.ts";
 import { flattenLines, visibleWidth } from "../utils.ts";
 
@@ -77,6 +78,10 @@ export class Box implements Component {
 		}
 	}
 
+	[VERTICAL_REGIONS]() {
+		return this.render === Box.prototype.render ? this.childLines?.regions(this.paddingY, this.paddingX) : undefined;
+	}
+
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		const contentWidth = Math.max(1, event.width - this.paddingX * 2);
 		const contentY = event.y - this.paddingY;
@@ -87,7 +92,7 @@ export class Box implements Component {
 			this.childLines?.width === contentWidth
 				? this.childLines
 				: renderChildLines(this.children, contentWidth, undefined);
-		return dispatchMouseToChildLines(layout, { ...event, x: contentX, y: contentY, width: contentWidth });
+		return dispatchMouseToChildLines(layout, { ...event, x: contentX, y: contentY, width: contentWidth }, this);
 	}
 
 	render(width: number): readonly string[] {

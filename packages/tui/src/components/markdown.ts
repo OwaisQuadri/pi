@@ -2,8 +2,15 @@ import { Lexer, Marked, type Token, Tokenizer, type TokenizerExtension, type Tok
 import markedCjkFriendly from "marked-cjk-friendly";
 import { renderLatex } from "../latex.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
-import type { Component } from "../tui.ts";
-import { applyBackgroundToLine, cjkPunctuationRegex, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import { type Component, LITERAL_TEXT, SELECTION_ROWS, type SelectionRow } from "../tui.ts";
+import {
+	applyBackgroundToLine,
+	cjkPunctuationRegex,
+	flattenLines,
+	stripTerminalSequences,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "../utils.ts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 
@@ -386,12 +393,76 @@ interface InlineStyleContext {
 	stylePrefix: string;
 }
 
+type SelectionRows = Map<number, SelectionRow>;
+
+const ruleRow: SelectionRow = { prefixes: [], isDecoration: true };
+const quoteRow: SelectionRow = { prefixes: [0], isDecoration: false };
+
+function recordWrappedSelection(
+	rows: SelectionRows,
+	row: number,
+	metadata: SelectionRow,
+	line: string,
+	wrapped: readonly string[],
+	indent: number,
+	continuation?: SelectionRow,
+): void {
+	const columns = metadata.generatedSeparatorColumns;
+	if (!columns) {
+		rows.set(row, metadata);
+		if (continuation) {
+			for (let i = 1; i < wrapped.length; i++) rows.set(row + i, continuation);
+		}
+		return;
+	}
+	if (wrapped.length === 1) {
+		rows.set(row, indent ? { ...metadata, generatedSeparatorColumns: columns.map((col) => col + indent) } : metadata);
+		return;
+	}
+
+	const source = stripTerminalSequences(line);
+	let cursor = 0;
+	let column = 0;
+	let separator = 0;
+	for (const [index, part] of wrapped.entries()) {
+		const text = stripTerminalSequences(part);
+		const start = source.indexOf(text, cursor);
+		column += visibleWidth(source.slice(cursor, start));
+		const end = column + visibleWidth(text);
+		const tableSeparatorsBefore = (metadata.tableSeparatorsBefore ?? 0) + separator;
+		const generatedSeparatorColumns: number[] = [];
+		const paddingBeforeSeparator: number[] = [];
+		while (separator < columns.length && columns[separator] < end) {
+			const offset = columns[separator] - column;
+			generatedSeparatorColumns.push(indent + offset);
+			paddingBeforeSeparator.push(Math.min(offset, metadata.paddingBeforeSeparator?.[separator] ?? 0));
+			separator++;
+		}
+		rows.set(row + index, { ...metadata, tableSeparatorsBefore, generatedSeparatorColumns, paddingBeforeSeparator });
+		cursor = start + text.length;
+		column = end;
+	}
+}
+
+function selectionRowsFor(token: Token): SelectionRows | undefined {
+	switch (token.type) {
+		case "blockquote":
+		case "list":
+		case "hr":
+		case "table":
+			return new Map();
+		default:
+			return undefined;
+	}
+}
+
 /** A top-level block of the last render, keyed by its source, reused by the next render. */
 interface RenderedBlock {
 	/** Width and type of the following block (which decides the spacing) that the lines were rendered for. */
 	width: number;
 	nextTokenType: string | undefined;
 	lines: string[];
+	selectionRows?: SelectionRows;
 	/** Highlighted lines of the block's code, keyed by language and source; they survive a resize or new spacing. */
 	highlightedCode: Map<string, string[]>;
 }
@@ -414,6 +485,7 @@ export class Markdown implements Component {
 	private cachedText?: string;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
+	[SELECTION_ROWS]?: SelectionRows;
 	// Parsed tokens depend only on the source, so they survive theme and width invalidation. Held weakly: a token tree is
 	// about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
 	// tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
@@ -445,9 +517,19 @@ export class Markdown implements Component {
 		this.options = options ? { ...options } : {};
 	}
 
+	get [LITERAL_TEXT](): boolean {
+		return this.render === Markdown.prototype.render;
+	}
+
 	setText(text: string): void {
 		this.text = text;
 		this.clearRenderCache();
+	}
+
+	setPaddingX(paddingX: number): void {
+		if (paddingX === this.paddingX) return;
+		this.paddingX = paddingX;
+		this.invalidate();
 	}
 
 	invalidate(): void {
@@ -469,6 +551,7 @@ export class Markdown implements Component {
 			return this.cachedLines;
 		}
 
+		this[SELECTION_ROWS] = undefined;
 		// Calculate available width for content (subtract horizontal padding)
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
 		const text = this.options.transform?.(this.text, contentWidth) ?? this.text;
@@ -510,11 +593,18 @@ export class Markdown implements Component {
 			const token = tokens[i];
 			const nextTokenType = tokens[i + 1]?.type;
 			const reused = reuseBlocks ? (blocks.get(token.raw) ?? previousBlocks?.get(token.raw)) : undefined;
-			const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
+			const block: RenderedBlock = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
 			if (block.width !== width || block.nextTokenType !== nextTokenType) {
 				this.renderBlock(block, token, nextTokenType, width, contentWidth);
 			}
 			if (reuseBlocks) blocks.set(token.raw, block);
+			if (block.selectionRows?.size) {
+				this[SELECTION_ROWS] ??= new Map();
+				const rows = this[SELECTION_ROWS];
+				for (const [row, metadata] of block.selectionRows) {
+					rows.set(this.paddingY + contentLines.length + row, metadata);
+				}
+			}
 			for (const line of block.lines) {
 				contentLines.push(line);
 			}
@@ -554,16 +644,23 @@ export class Markdown implements Component {
 		const rightMargin = " ".repeat(this.paddingX);
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const lines: string[] = [];
+		const tokenRows = selectionRowsFor(token);
 		// Image lines skip wrapping, so split them here: hard breaks after an image must stay separate rows.
-		const tokenLines = this.renderToken(token, contentWidth, nextTokenType).flatMap((line) =>
+		const tokenLines = this.renderToken(token, contentWidth, nextTokenType, undefined, tokenRows).flatMap((line) =>
 			isImageLine(line) ? line.split("\n") : [line],
 		);
-		for (const line of tokenLines) {
+		block.selectionRows = tokenRows?.size ? new Map() : undefined;
+		for (const [row, line] of tokenLines.entries()) {
 			if (isImageLine(line)) {
 				lines.push(line);
 				continue;
 			}
-			for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
+			const wrapped = wrapTextWithAnsi(line, contentWidth);
+			const metadata = tokenRows?.get(row);
+			if (metadata && block.selectionRows) {
+				recordWrappedSelection(block.selectionRows, lines.length, metadata, line, wrapped, this.paddingX);
+			}
+			for (const wrappedLine of wrapped) {
 				const lineWithMargins = leftMargin + wrappedLine + rightMargin;
 				if (bgFn) {
 					lines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
@@ -674,6 +771,7 @@ export class Markdown implements Component {
 		width: number,
 		nextTokenType?: string,
 		styleContext?: InlineStyleContext,
+		selectionRows?: SelectionRows,
 	): string[] {
 		const lines: string[] = [];
 
@@ -767,18 +865,14 @@ export class Markdown implements Component {
 			}
 
 			case "list": {
-				const listLines = this.renderList(token as Tokens.List, 0, width, styleContext);
-				lines.push(...listLines);
+				this.renderList(token as Tokens.List, 0, width, lines, styleContext, selectionRows);
 				// Don't add spacing after lists if a space token follows
 				// (the space token will handle it)
 				break;
 			}
 
-			case "table": {
-				const tableLines = this.renderTable(token as Tokens.Table, width, nextTokenType, styleContext);
-				lines.push(...tableLines);
-				break;
-			}
+			case "table":
+				return this.renderTable(token as Tokens.Table, width, nextTokenType, styleContext, selectionRows);
 
 			case "blockquote": {
 				const quoteStyle = (text: string) => this.theme.quote(this.theme.italic(text));
@@ -797,9 +891,18 @@ export class Markdown implements Component {
 				if (width < 3) {
 					const quoteTokens = token.tokens || [];
 					for (let i = 0; i < quoteTokens.length; i++) {
-						for (const line of this.renderToken(quoteTokens[i], width, quoteTokens[i + 1]?.type, styleContext)) {
-							lines.push(line);
+						const nested = selectionRowsFor(quoteTokens[i]);
+						const childLines = this.renderToken(
+							quoteTokens[i],
+							width,
+							quoteTokens[i + 1]?.type,
+							styleContext,
+							nested,
+						);
+						if (nested) {
+							for (const [row, metadata] of nested) selectionRows?.set(lines.length + row, metadata);
 						}
+						for (const line of childLines) lines.push(line);
 					}
 					break;
 				}
@@ -816,15 +919,20 @@ export class Markdown implements Component {
 				};
 				const quoteTokens = token.tokens || [];
 				const renderedQuoteLines: string[] = [];
+				const nestedRows: (SelectionRow | undefined)[] = [];
 				for (let i = 0; i < quoteTokens.length; i++) {
 					const quoteToken = quoteTokens[i];
 					const nextQuoteToken = quoteTokens[i + 1];
-					for (const line of this.renderToken(
+					const nested = selectionRowsFor(quoteToken);
+					const childLines = this.renderToken(
 						quoteToken,
 						quoteContentWidth,
 						nextQuoteToken?.type,
 						quoteInlineStyleContext,
-					)) {
+						nested,
+					);
+					for (const [index, line] of childLines.entries()) {
+						if (nested) nestedRows[renderedQuoteLines.length] = nested.get(index);
 						renderedQuoteLines.push(line);
 					}
 				}
@@ -834,12 +942,17 @@ export class Markdown implements Component {
 					renderedQuoteLines.pop();
 				}
 
-				for (const quoteLine of renderedQuoteLines) {
+				for (const [row, quoteLine] of renderedQuoteLines.entries()) {
 					const styledLine = applyQuoteStyle(quoteLine);
 					const wrappedLines = wrapTextWithAnsi(styledLine, quoteContentWidth);
-					for (const wrappedLine of wrappedLines) {
-						lines.push(this.theme.quoteBorder("│ ") + wrappedLine);
+					if (selectionRows) {
+						const nested = nestedRows[row];
+						const metadata = nested
+							? { ...nested, prefixes: [0, ...nested.prefixes.map((bar) => bar + 1)] }
+							: quoteRow;
+						recordWrappedSelection(selectionRows, lines.length, metadata, styledLine, wrappedLines, 2, quoteRow);
 					}
+					for (const wrappedLine of wrappedLines) lines.push(this.theme.quoteBorder("│ ") + wrappedLine);
 				}
 				if (nextTokenType && nextTokenType !== "space") {
 					lines.push(""); // Add spacing after blockquotes (unless space token follows)
@@ -848,6 +961,7 @@ export class Markdown implements Component {
 			}
 
 			case "hr":
+				selectionRows?.set(lines.length, ruleRow);
 				lines.push(this.theme.hr("─".repeat(Math.min(width, 80))));
 				if (nextTokenType && nextTokenType !== "space") {
 					lines.push(""); // Add spacing after horizontal rules (unless space token follows)
@@ -1007,8 +1121,14 @@ export class Markdown implements Component {
 	/**
 	 * Render a list with proper nesting support
 	 */
-	private renderList(token: Tokens.List, depth: number, width: number, styleContext?: InlineStyleContext): string[] {
-		const lines: string[] = [];
+	private renderList(
+		token: Tokens.List,
+		depth: number,
+		width: number,
+		lines: string[],
+		styleContext?: InlineStyleContext,
+		selectionRows?: SelectionRows,
+	): void {
 		const indent = "    ".repeat(depth);
 		// Use the list's start property (defaults to 1 for ordered lists)
 		const startNumber = typeof token.start === "number" ? token.start : 1;
@@ -1032,14 +1152,28 @@ export class Markdown implements Component {
 
 			for (const itemToken of item.tokens) {
 				if (itemToken.type === "list") {
-					lines.push(...this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext));
+					this.renderList(itemToken as Tokens.List, depth + 1, width, lines, styleContext, selectionRows);
 					renderedAnyLine = true;
 					continue;
 				}
 
-				const itemLines = this.renderToken(itemToken, itemWidth, undefined, styleContext);
-				for (const line of itemLines) {
-					for (const wrappedLine of wrapTextWithAnsi(line, itemWidth)) {
+				const nested = selectionRowsFor(itemToken);
+				const itemLines = this.renderToken(itemToken, itemWidth, undefined, styleContext, nested);
+				for (const [row, line] of itemLines.entries()) {
+					const wrapped = wrapTextWithAnsi(line, itemWidth);
+					const metadata = nested?.get(row);
+					if (metadata && selectionRows) {
+						const shift = renderedAnyLine ? 0 : marker.replace(/\s/g, "").length;
+						recordWrappedSelection(
+							selectionRows,
+							lines.length,
+							shift ? { ...metadata, prefixes: metadata.prefixes.map((bar) => bar + shift) } : metadata,
+							line,
+							wrapped,
+							visibleWidth(renderedAnyLine ? continuationPrefix : firstPrefix),
+						);
+					}
+					for (const wrappedLine of wrapped) {
 						const linePrefix = renderedAnyLine ? continuationPrefix : firstPrefix;
 						lines.push(linePrefix + wrappedLine);
 						renderedAnyLine = true;
@@ -1055,8 +1189,6 @@ export class Markdown implements Component {
 				lines.push("");
 			}
 		}
-
-		return lines;
 	}
 
 	/**
@@ -1098,6 +1230,7 @@ export class Markdown implements Component {
 		availableWidth: number,
 		nextTokenType?: string,
 		styleContext?: InlineStyleContext,
+		selectionRows?: SelectionRows,
 	): string[] {
 		const lines: string[] = [];
 		const numCols = token.header.length;
@@ -1212,53 +1345,61 @@ export class Markdown implements Component {
 
 		// Render top border
 		const topBorderCells = columnWidths.map((w) => "─".repeat(w));
+		selectionRows?.set(lines.length, ruleRow);
 		lines.push(`┌─${topBorderCells.join("─┬─")}─┐`);
 
-		// Render header with wrapping
-		const headerCellLines: string[][] = token.header.map((cell, i) => {
-			const text = this.renderInlineTokens(cell.tokens || [], styleContext);
-			return this.wrapCellText(text, columnWidths[i], styleContext?.stylePrefix);
-		});
-		const headerLineCount = Math.max(...headerCellLines.map((c) => c.length));
-
-		for (let lineIdx = 0; lineIdx < headerLineCount; lineIdx++) {
-			const rowParts = headerCellLines.map((cellLines, colIdx) => {
-				const text = cellLines[lineIdx] || "";
-				const padded = text + " ".repeat(Math.max(0, columnWidths[colIdx] - visibleWidth(text)));
-				return this.theme.bold(padded);
+		const renderRow = (row: Tokens.TableCell[]) => {
+			const rowCellLines = row.map((cell, i) => {
+				const text = this.renderInlineTokens(cell.tokens || [], styleContext);
+				return this.wrapCellText(text, columnWidths[i], styleContext?.stylePrefix);
 			});
-			lines.push(`│ ${rowParts.join(" │ ")} │`);
-		}
+			const rowLineCount = Math.max(...rowCellLines.map((cell) => cell.length));
+			for (let lineIdx = 0; lineIdx < rowLineCount; lineIdx++) {
+				let column = 0;
+				const generatedSeparatorColumns = [column];
+				const paddingBeforeSeparator = [0];
+				const rowParts = rowCellLines.map((cellLines, colIdx) => {
+					const text = cellLines[lineIdx] || "";
+					const width = visibleWidth(text);
+					const padding = Math.max(0, columnWidths[colIdx] - width);
+					paddingBeforeSeparator.push(padding + 1);
+					column += width + padding + 3;
+					generatedSeparatorColumns.push(column);
+					const padded = text + " ".repeat(padding);
+					return row[colIdx].header ? this.theme.bold(padded) : padded;
+				});
+				selectionRows?.set(lines.length, {
+					prefixes: [],
+					isDecoration: false,
+					generatedSeparatorColumns,
+					paddingBeforeSeparator,
+				});
+				lines.push(`│ ${rowParts.join(" │ ")} │`);
+			}
+		};
+
+		// Render header with wrapping
+		renderRow(token.header);
 
 		// Render separator
 		const separatorCells = columnWidths.map((w) => "─".repeat(w));
 		const separatorLine = `├─${separatorCells.join("─┼─")}─┤`;
+		selectionRows?.set(lines.length, ruleRow);
 		lines.push(separatorLine);
 
 		// Render rows with wrapping
 		for (let rowIndex = 0; rowIndex < token.rows.length; rowIndex++) {
-			const row = token.rows[rowIndex];
-			const rowCellLines: string[][] = row.map((cell, i) => {
-				const text = this.renderInlineTokens(cell.tokens || [], styleContext);
-				return this.wrapCellText(text, columnWidths[i], styleContext?.stylePrefix);
-			});
-			const rowLineCount = Math.max(...rowCellLines.map((c) => c.length));
-
-			for (let lineIdx = 0; lineIdx < rowLineCount; lineIdx++) {
-				const rowParts = rowCellLines.map((cellLines, colIdx) => {
-					const text = cellLines[lineIdx] || "";
-					return text + " ".repeat(Math.max(0, columnWidths[colIdx] - visibleWidth(text)));
-				});
-				lines.push(`│ ${rowParts.join(" │ ")} │`);
-			}
+			renderRow(token.rows[rowIndex]);
 
 			if (rowIndex < token.rows.length - 1) {
+				selectionRows?.set(lines.length, ruleRow);
 				lines.push(separatorLine);
 			}
 		}
 
 		// Render bottom border
 		const bottomBorderCells = columnWidths.map((w) => "─".repeat(w));
+		selectionRows?.set(lines.length, ruleRow);
 		lines.push(`└─${bottomBorderCells.join("─┴─")}─┘`);
 
 		if (nextTokenType && nextTokenType !== "space") {

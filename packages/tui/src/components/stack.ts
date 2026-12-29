@@ -1,5 +1,12 @@
 import { LAYOUT_NODE, type LayoutViewport, type StackLayoutEntry, type StackLayoutNode } from "../layout-node.ts";
-import { type Component, Container } from "../tui.ts";
+import {
+	type Component,
+	Container,
+	dispatchMouseEvent,
+	forwardMouseResult,
+	type TuiMouseDispatchResult,
+	type TuiMouseEvent,
+} from "../tui.ts";
 
 export interface StackEntryOptions {
 	basis?: number | "auto";
@@ -31,6 +38,14 @@ function normalizeSize(value: number | undefined, fallback: number): number {
 
 export abstract class Stack extends Container {
 	protected readonly entries: StackLayoutEntry[] = [];
+	protected readonly renderedRegions: {
+		component: Component;
+		slot?: number;
+		x: number;
+		y: number;
+		width: number;
+		height: number;
+	}[] = [];
 	protected readonly gap: number;
 	protected readonly align: "stretch" | "start" | "center" | "end";
 	protected abstract readonly layoutType: "vstack" | "hstack";
@@ -61,12 +76,38 @@ export abstract class Stack extends Container {
 	override removeChild(component: Component): void {
 		super.removeChild(component);
 		const index = this.entries.findIndex((entry) => entry.component === component);
-		if (index !== -1) this.entries.splice(index, 1);
+		if (index === -1) return;
+		this.entries.splice(index, 1);
+		for (let i = this.renderedRegions.length - 1; i >= 0; i--) {
+			const region = this.renderedRegions[i];
+			if (region.slot === undefined) {
+				if (region.component === component) this.renderedRegions.splice(i, 1);
+			} else if (region.slot === index) this.renderedRegions.splice(i, 1);
+			else if (region.slot > index) this.renderedRegions[i] = { ...region, slot: region.slot - 1 };
+		}
 	}
 
 	override clear(): void {
 		super.clear();
 		this.entries.length = 0;
+		this.renderedRegions.length = 0;
+	}
+
+	get childRegions(): Readonly<typeof this.renderedRegions> {
+		return this.renderedRegions;
+	}
+
+	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		for (const region of this.renderedRegions) {
+			const { component, width, height } = region;
+			const x = event.x - region.x;
+			const y = event.y - region.y;
+			if (x < 0 || x >= width || y < 0 || y >= height) continue;
+			if (!this.children.includes(component)) return undefined;
+			const result = dispatchMouseEvent(component, { ...event, x, y, width, height });
+			return result && forwardMouseResult(this, event, result);
+		}
+		return undefined;
 	}
 
 	[LAYOUT_NODE](): StackLayoutNode {

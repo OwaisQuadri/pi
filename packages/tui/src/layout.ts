@@ -1,3 +1,4 @@
+import type { PagedDocument } from "./components/paged-document.ts";
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { getLayoutNode } from "./layout-node.ts";
@@ -30,6 +31,7 @@ export interface LayoutBox {
 	lineOffset?: number;
 	scrollView?: ScrollView;
 	scrollContentLines?: readonly string[];
+	pagedDocument?: PagedDocument;
 	layer: number;
 }
 
@@ -141,22 +143,33 @@ function layoutComponent(
 	}
 
 	if (node.type === "scroll") {
-		const previousScrollTop = node.state.scrollTop;
+		const scrollView = node.state as ScrollView;
 		const contentWidth = node.state.getContentWidth(safeWidth);
-		const childBox = layoutComponent(
-			context,
-			node.component,
-			x,
-			y - previousScrollTop,
-			contentWidth,
-			undefined,
-			clip,
-		);
+		const pages =
+			height === undefined
+				? undefined
+				: node.state.layoutPages?.(contentWidth, height, context.reusableOutput !== undefined);
+		const previousScrollTop = node.state.scrollTop;
+		const childBox: LayoutBox = pages
+			? {
+					component: node.component,
+					rect: { x, y: y - previousScrollTop, width: contentWidth, height: pages.height },
+					clip,
+					children: [],
+					layer: 0,
+				}
+			: layoutComponent(context, node.component, x, y - previousScrollTop, contentWidth, undefined, clip);
 		const contentHeight = childBox.rect.height;
 		const viewportHeight = height === undefined ? contentHeight : Math.max(0, Math.floor(height));
 		node.state.updateLayout(contentHeight, viewportHeight, context.requestRender);
 		translateBox(childBox, previousScrollTop - node.state.scrollTop);
-		const scrollView = node.state as ScrollView;
+		if (pages) {
+			childBox.lines = Array.from(
+				{ length: viewportHeight },
+				(_, i) => pages.document.lineAt(scrollView.scrollTop + i) ?? "",
+			);
+			childBox.lineOffset = -scrollView.scrollTop;
+		}
 		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		const childClip = intersect(clip, rect);
@@ -166,7 +179,9 @@ function layoutComponent(
 			clip: childClip,
 			children: [childBox],
 			scrollView,
-			scrollContentLines: renderCached(context, node.component, contentWidth),
+			...(pages
+				? { pagedDocument: pages.document }
+				: { scrollContentLines: renderCached(context, node.component, contentWidth) }),
 			layer: 0,
 		};
 		childBox.parent = box;
@@ -208,9 +223,10 @@ function layoutComponent(
 		typeof entry.basis === "number" ? entry.basis : measureWidth(context, entry.component, safeWidth),
 	);
 	const widths = allocateStackSizes(entries, intrinsicWidths, safeWidth, node.gap);
-	const intrinsicHeights = entries.map((entry, index) =>
-		measureHeight(context, entry.component, Math.max(1, widths[index]!)),
-	);
+	const intrinsicHeights =
+		height !== undefined && node.align === "stretch"
+			? []
+			: entries.map((entry, index) => measureHeight(context, entry.component, Math.max(1, widths[index])));
 	const allocatedHeight =
 		height === undefined
 			? intrinsicHeights.reduce((max, childHeight) => Math.max(max, childHeight), 0)
@@ -225,8 +241,8 @@ function layoutComponent(
 	};
 	let childX = x;
 	for (let index = 0; index < entries.length; index++) {
-		const naturalChildHeight = intrinsicHeights[index]!;
-		const childHeight = node.align === "stretch" ? allocatedHeight : Math.min(allocatedHeight, naturalChildHeight);
+		const childHeight =
+			node.align === "stretch" ? allocatedHeight : Math.min(allocatedHeight, intrinsicHeights[index]);
 		let childY = y;
 		if (node.align === "center") childY += Math.floor((allocatedHeight - childHeight) / 2);
 		else if (node.align === "end") childY += allocatedHeight - childHeight;
@@ -363,14 +379,14 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
 	}
 	for (const child of box.children) paintBox(child, screen, totalWidth);
 
-	if (box.scrollView && box.scrollContentLines && box.scrollView.scrollTop > 0 && box.rect.height > 0) {
+	if (box.scrollView && box.scrollView.scrollTop > 0 && box.rect.height > 0) {
 		// Find the nearest image line above the viewport. Placeholder rows below an
 		// image line may contain padding, borders, or side-by-side text, so the search
 		// is bounded by the tallest registered image instead of by row content.
 		const scrollTop = box.scrollView.scrollTop;
 		const minRow = Math.max(0, scrollTop - getMaxKittyImageRows());
 		for (let imageRow = scrollTop - 1; imageRow >= minRow; imageRow--) {
-			const imageLine = box.scrollContentLines[imageRow] ?? "";
+			const imageLine = box.scrollContentLines?.[imageRow] ?? box.pagedDocument?.lineAt(imageRow) ?? "";
 			if (!isImageLine(imageLine)) continue;
 			const metadata = getKittyImageMetadata(imageLine);
 			if (!metadata) continue;
@@ -387,14 +403,6 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
 	paintScrollbar(box, screen, totalWidth);
 }
 
-/**
- * Lay out and paint one frame.
- *
- * `reusableOutput` is an earlier frame's `renderCache`; its output is used instead of calling
- * `render()`. Pass it only when no component changed since that frame, e.g. when only a scroll
- * position moved: the frame then costs O(viewport) instead of re-rendering the whole scrollable
- * document. Each frame keeps only the output it used, so reuse never accumulates across frames.
- */
 export function renderLayoutFrame(
 	root: Component,
 	width: number,
