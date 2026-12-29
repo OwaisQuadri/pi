@@ -84,7 +84,16 @@ function renderToolPage(
 }
 
 function previewFixture(
-	scenario: "replace" | "retain" | "replaceStack" | "retainStack" | "resize" | "click" | "delegate" | "enableInput",
+	scenario:
+		| "replace"
+		| "retain"
+		| "replaceStack"
+		| "retainStack"
+		| "resize"
+		| "click"
+		| "delegate"
+		| "replaceDelegate"
+		| "enableInput",
 ) {
 	const events: string[] = [];
 	function preview(name: string, focus: "press" | "click" | "none" = "press"): Component {
@@ -126,16 +135,22 @@ function previewFixture(
 			stack.addChild(expanded && scenario === "replaceStack" ? replacement : original);
 			return stack;
 		}
-		if (scenario === "delegate") {
-			if (expanded) return replacement;
+		if (scenario === "delegate" || scenario === "replaceDelegate") {
+			if (expanded) {
+				if (!(lastComponent instanceof VStack)) return replacement;
+				lastComponent.clear();
+				lastComponent.addChild(replacement);
+				return lastComponent;
+			}
 			if (lastComponent) return lastComponent;
 			const inner = new Container();
 			inner.addChild(original);
-			return {
+			const host: Component = {
 				render: (width) => inner.render(width),
 				invalidate: () => inner.invalidate(),
 				handleMouse: (event) => inner.handleMouse(event),
 			};
+			return scenario === "delegate" ? host : new VStack([host]);
 		}
 		const container = lastComponent instanceof Container ? lastComponent : new Container();
 		container.clear();
@@ -193,8 +208,32 @@ it("toolExecution_childReplacedBeforePaint_dropsFocusAndCapture", () => {
 	expect(events).toEqual(["original:press"]);
 });
 
-it("toolExecution_privateContainer_keepsFocusAndCaptureUntilRendererChanges", () => {
-	const { tool, ui, terminal, screen, events, press, drag, release } = previewFixture("delegate");
+it("toolExecution_newPressBeforeRepaint_doesNotReviveRemovedChild", () => {
+	const { tool, ui, terminal, events, press, drag, release } = previewFixture("replace");
+	press();
+	release();
+	expect(events).toContain("original:click");
+	events.length = 0;
+	tool.setExpanded(true);
+	press();
+	ui.renderNow();
+	terminal.sendInput("p");
+	drag();
+	release();
+	expect(events).toEqual([]);
+	press();
+	release();
+	terminal.sendInput("q");
+	expect(events).toContain("replacement:q");
+});
+
+it("toolExecution_privateContainer_keepsFocusAndCaptureUntilRendererChanges", () => checkPrivateContainer("delegate"));
+
+it("toolExecution_privateContainerInStack_dropsFocusAndCaptureWithHost", () =>
+	checkPrivateContainer("replaceDelegate"));
+
+function checkPrivateContainer(scenario: "delegate" | "replaceDelegate") {
+	const { tool, ui, terminal, screen, events, press, drag, release } = previewFixture(scenario);
 	press();
 	ui.renderNow();
 	terminal.sendInput("p");
@@ -204,10 +243,11 @@ it("toolExecution_privateContainer_keepsFocusAndCaptureUntilRendererChanges", ()
 	tool.setExpanded(true);
 	ui.renderNow();
 	expect(screen()).toContain("replacement");
+	expect(ui.getFocusedComponent()).toBeNull();
 	terminal.sendInput("q");
 	release();
 	expect(events).toEqual([]);
-});
+}
 
 it("toolExecution_previewEnablesInputOnPress_receivesKeys", () => {
 	const { terminal, events, press } = previewFixture("enableInput");
