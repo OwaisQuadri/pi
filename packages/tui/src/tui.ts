@@ -23,9 +23,11 @@ import {
 import {
 	extractAnsiCode,
 	extractSegments,
+	getGraphemeSegmenter,
 	normalizeTerminalOutput,
 	sliceByColumn,
 	sliceWithWidth,
+	stripTerminalSequences,
 	visibleWidth,
 } from "./utils.ts";
 
@@ -84,8 +86,58 @@ export interface TuiMouseDispatchTarget {
 export interface TuiMouseDispatchResult extends TuiMouseEventResult {
 	handled: true;
 	target: TuiMouseDispatchTarget;
+	forwardingHosts?: readonly Component[];
 	/** Keyboard focus target, which may be a delegating parent container. */
 	focusTarget?: Component;
+	focusFallback?: KeyboardFallback;
+}
+
+interface KeyboardFallback {
+	host: WeakRef<Component>;
+	childHost?: WeakRef<Component>;
+	target: WeakRef<Component>;
+	next?: KeyboardFallback;
+}
+
+export const TRANSPARENT_KEYBOARD_GUARD = Symbol("transparentKeyboardGuard");
+
+export function ownsKeyboardInput(component: Component): boolean {
+	return keyboardInputKind(component) !== undefined;
+}
+
+function keyboardInputKind(component: Component): "getter" | "method" | undefined {
+	for (let owner: object | null = component; owner; owner = Reflect.getPrototypeOf(owner)) {
+		const descriptor = Reflect.getOwnPropertyDescriptor(owner, "handleInput");
+		if (!descriptor) continue;
+		if (component[TRANSPARENT_KEYBOARD_GUARD]) return undefined;
+		if (descriptor.get) return "getter";
+		return typeof descriptor.value === "function" ? "method" : undefined;
+	}
+	return undefined;
+}
+
+export function forwardMouseResult(
+	component: Component,
+	event: TuiMouseEvent,
+	result: TuiMouseDispatchResult,
+	childHost?: Component,
+): TuiMouseDispatchResult {
+	if (event.type !== "press" && !result.focus && !result.capture) return result;
+	const forwarded = { ...result, forwardingHosts: [...(result.forwardingHosts ?? []), component] };
+	const target = result.focusTarget ?? result.target.component;
+	if (!result.focus || target === component) return forwarded;
+	const kind = keyboardInputKind(component);
+	if (!kind) return forwarded;
+	let focusFallback: KeyboardFallback | undefined;
+	if (kind === "getter") {
+		focusFallback = {
+			host: new WeakRef(component),
+			childHost: childHost && !getRenderedHosts(component) ? new WeakRef(childHost) : undefined,
+			target: new WeakRef(target),
+			next: result.focusFallback,
+		};
+	}
+	return { ...forwarded, focusTarget: component, focusFallback };
 }
 
 /**
@@ -100,7 +152,9 @@ export function dispatchMouseEvent(component: Component, event: TuiMouseEvent): 
 		// keys to that child itself, so it keeps keyboard focus. Focusing the child directly would leave
 		// focus on a detached component once the host removes it, e.g. a closed settings submenu.
 		const forwarded = result as TuiMouseDispatchResult;
-		return forwarded.focus && component.handleInput ? { ...forwarded, focusTarget: component } : forwarded;
+		const childHost = forwarded.forwardingHosts?.at(-1);
+		if (childHost === component) return forwarded;
+		return forwardMouseResult(component, event, forwarded, childHost);
 	}
 	if (!result.handled && !result.capture && !result.focus) return undefined;
 	return {
@@ -128,7 +182,35 @@ export function retargetMouseEvent(event: TuiMouseEvent, target: TuiMouseDispatc
 	};
 }
 
+export const PRESERVES_CHILD_LAYOUT = Symbol("preservesChildLayout");
+export const VERTICAL_REGIONS = Symbol("verticalRegions");
+export const HORIZONTAL_REGIONS = Symbol("horizontalRegions");
+export const SELECTION_ROWS = Symbol("selectionRows");
+export const LITERAL_TEXT = Symbol("literalText");
+
+export interface SelectionRow {
+	readonly prefixes: readonly number[];
+	readonly quoteContentStart?: number;
+	readonly generatedSeparatorColumns?: readonly number[];
+	readonly paddingBeforeSeparator?: readonly number[];
+	readonly tableSeparatorsBefore?: number;
+	readonly isDecoration: boolean;
+}
+
+type VerticalRegion = { component: Component; x?: number; y: number; height: number; slot?: number };
+
+type HorizontalRegion = VerticalRegion & { x: number; width: number };
+
 export interface Component {
+	readonly [TRANSPARENT_KEYBOARD_GUARD]?: boolean;
+	readonly [PRESERVES_CHILD_LAYOUT]?: boolean;
+	[VERTICAL_REGIONS]?(height: number): readonly VerticalRegion[] | undefined;
+	[HORIZONTAL_REGIONS]?():
+		| { width: number; children: readonly Component[]; regions: readonly HorizontalRegion[] }
+		| undefined;
+	[SELECTION_ROWS]?: ReadonlyMap<number, SelectionRow>;
+	readonly [LITERAL_TEXT]?: boolean;
+
 	/**
 	 * Render the component to lines for the given viewport width
 	 * @param width - Current viewport width
@@ -343,10 +425,21 @@ export interface OverlayHandle {
 	getBounds(): OverlayBounds | undefined;
 }
 
+type KeyboardFocus = {
+	readonly component: Component | null;
+	readonly fallback?: KeyboardFallback;
+	readonly fallbackFrom?: KeyboardFallback;
+};
+
+type ResolvedKeyboardInput = {
+	focus: KeyboardFocus;
+	input: Component["handleInput"];
+};
+
 type OverlayStackEntry = {
 	component: Component;
 	options?: OverlayOptions;
-	preFocus: Component | null;
+	preFocus: KeyboardFocus;
 	hidden: boolean;
 	focusOrder: number;
 	bounds?: OverlayBounds;
@@ -382,7 +475,40 @@ const RENDERED_CHILD_LINES = Symbol("renderedChildLines");
  * One child's output in a container's {@link ChildLines}: the lines a component rendered, or the child lines of a
  * nested plain container, which are not joined on their own.
  */
-type ChildEntry = { kind: "lines"; lines: readonly string[] } | { kind: "nested"; childLines: ChildLines };
+type ChildEntry =
+	| ({ kind: "lines" } & SelectionLines)
+	| HorizontalLines
+	| { kind: "nested"; childLines: ChildLines; readonly lines?: readonly string[] };
+
+interface SelectionLines {
+	lines: readonly string[];
+	selectionX?: number;
+}
+
+interface SelectionSource extends SelectionLines {
+	rows: Component[typeof SELECTION_ROWS];
+}
+
+interface HorizontalLines extends SelectionLines {
+	kind: "columns";
+	children: readonly Component[];
+	columns: readonly HorizontalRegion[];
+}
+
+function columnEntry({ lines }: HorizontalLines, { component, x, y, width, height }: HorizontalRegion): ChildEntry {
+	const part = lines.slice(y, y + height).map((line) => sliceByColumn(line, x, width, true));
+	return renderedEntry(component, width, part);
+}
+
+type ParentPath = readonly { component: WeakRef<Component>; occurrence: number }[];
+
+function childOccurrence(children: readonly Component[], index: number): number {
+	let occurrence = 0;
+	for (let sibling = 0; sibling < index; sibling++) {
+		if (children[sibling] === children[index]) occurrence++;
+	}
+	return occurrence;
+}
 
 /**
  * Child output of a container, kept across frames. The lines are joined only when asked for (joinLines()): a plain
@@ -390,6 +516,7 @@ type ChildEntry = { kind: "lines"; lines: readonly string[] } | { kind: "nested"
  * level copying all lines.
  */
 export class ChildLines {
+	readonly kind = "rows";
 	readonly width: number;
 	readonly children: readonly Component[];
 	/** Each child's output. An unchanged child's entry takes the array it returned last, see renderChildLines. */
@@ -417,34 +544,136 @@ export class ChildLines {
 		return this.joined;
 	}
 
+	regions(y: number, x = 0): VerticalRegion[] {
+		return this.children.map((component, index) => {
+			const height = entryHeight(this.entries[index]);
+			const region = { component, x, y, height };
+			y += height;
+			return region;
+		});
+	}
+
 	/** The place `row` shows, kept in a form that finds it again in these children's lines at another width. */
-	anchorAt(row: number): ChildLinesAnchor | undefined {
+	anchorAt(row: number, cell?: ChildLinesCell): ChildLinesAnchor | undefined {
 		const path: number[] = [];
-		let current: ChildLines = this;
+		let current: ChildLines | HorizontalLines = this;
+		const parent: ParentPath[number][] = [];
 		let offset = row;
+		let column: HorizontalRegion | undefined;
+		let columnStart = 0;
+		let columnDepth = 0;
+		let marginCol: number | undefined;
 		while (true) {
 			let index = 0;
-			while (index < current.entries.length && offset >= entryHeight(current.entries[index]!)) {
-				offset -= entryHeight(current.entries[index]!);
-				index++;
+			let entry: ChildEntry;
+			if (current.kind === "rows") {
+				while (index < current.entries.length && offset >= entryHeight(current.entries[index])) {
+					offset -= entryHeight(current.entries[index]);
+					index++;
+				}
+				entry = current.entries[index];
+			} else {
+				if (column?.slot === undefined) return undefined;
+				index = column.slot;
+				entry = columnEntry(current, column);
 			}
-			const entry = current.entries[index];
 			if (!entry) return undefined;
 			path.push(index);
+			const component = current.children[index];
+			const occurrence = childOccurrence(current.children, index);
 			if (entry.kind === "nested") {
+				parent.push({ component: new WeakRef(component), occurrence });
 				current = entry.childLines;
 				continue;
 			}
+			if (cell && entry.kind === "columns") {
+				const col = cell.col - columnStart - (cell.boundary ? 1 : 0);
+				column = cell.sourceStart
+					? undefined
+					: entry.columns.findLast(
+							({ x, y, width, height }) => width > 0 && col >= x && offset >= y && offset < y + height,
+						);
+				if (!column) {
+					const line = entry.lines[offset];
+					const following = entry.columns.filter(
+						({ x, y, width, height }) => width > 0 && x + width > col && offset >= y && offset < y + height,
+					);
+					column = following.find(
+						({ x, width }) => stripTerminalSequences(sliceByColumn(line, x, width, true)).trim() !== "",
+					);
+					if (!cell.sourceStart) {
+						if (!cell.boundary) column ??= following[0];
+						if (column) {
+							marginCol ??= cell.col;
+							cell.boundary = false;
+						}
+					}
+					if (column) cell.col = columnStart + Math.max(col, column.x);
+				}
+				if (column) {
+					const line = sliceByColumn(entry.lines[offset], column.x, column.width, true);
+					const end = column.x + (visibleWidth(stripTerminalSequences(line).trimEnd()) || column.width);
+					if (col >= end) {
+						const right = entry.columns.find(
+							({ x, y, width, height }) => width > 0 && x > col && offset >= y && offset < y + height,
+						);
+						cell.col = columnStart + end;
+						cell.boundary = true;
+						if (right) cell.columnGapEnd = columnStart + right.x;
+					}
+					parent.push({ component: new WeakRef(component), occurrence });
+					current = entry;
+					offset -= column.y;
+					columnStart += column.x;
+					columnDepth = path.length + 1;
+					continue;
+				}
+			}
+			if (cell) {
+				const origin = columnStart + (entry.selectionX ?? 0);
+				const metadata = component[SELECTION_ROWS]?.get(offset);
+				if (cell.sourceStart || marginCol !== undefined) {
+					const line = stripTerminalSequences(entry.lines[offset]);
+					const start = selectionSourceStart(line, cell.col - columnStart, metadata, entry.selectionX);
+					if (start !== undefined) cell.col = columnStart + start;
+				}
+				normalizeCellPadding(cell, origin, metadata);
+				const target = selectionPosition(component, entry, {
+					kind: "column",
+					row: offset,
+					cell: { col: cell.col - columnStart, boundary: cell.boundary },
+				});
+				if (!target) return undefined;
+				const { place } = target;
+				place.resolved.origin = origin;
+				if (column) {
+					place.resolved.column = {
+						x: columnStart,
+						width: column.width,
+						descendants: path.length - columnDepth,
+					};
+				}
+				if (place.kind === "cell" && place.cellOffset < 0 && place.resolved.col !== undefined) {
+					cell.col = columnStart + place.resolved.col;
+					cell.boundary = true;
+				}
+				if (marginCol !== undefined) {
+					cell.leadingGap = cell.col - marginCol;
+					cell.boundary = true;
+				}
+				return { path, component, parent, occurrence, ...target };
+			}
 			let textBefore = 0;
-			for (let line = 0; line < offset; line++) textBefore += countText(entry.lines[line]!);
+			for (let line = 0; line < offset; line++) textBefore += countText(entry.lines[line]);
 			let place: ChildLinesAnchor["place"] = { kind: "text" };
-			if (countText(entry.lines[offset]!) === 0) {
+			if (countText(entry.lines[offset]) === 0) {
 				let blankRowsAbove = 0;
-				while (blankRowsAbove < offset && countText(entry.lines[offset - blankRowsAbove - 1]!) === 0)
+				while (blankRowsAbove < offset && countText(entry.lines[offset - blankRowsAbove - 1]) === 0) {
 					blankRowsAbove++;
+				}
 				place = { kind: "blank", blankRowsAbove };
 			}
-			return { path, component: current.children[index]!, textBefore, place };
+			return { path, component, parent, occurrence, textBefore, place };
 		}
 	}
 
@@ -452,25 +681,55 @@ export class ChildLines {
 	rowOf(anchor: ChildLinesAnchor): number | undefined {
 		const found = followPath(this, anchor.path, anchor.component);
 		if (!found) return undefined;
-		const { lines } = found;
+		return found.lines.length ? this.resolvePlace(anchor, found)?.row : found.row;
+	}
+
+	positionOfPlace(
+		anchor: Omit<ChildLinesAnchor, "component">,
+		component?: Component,
+	): { row: number; col?: number; component: Component; path?: readonly number[]; parent?: ParentPath } | undefined {
+		const found = followPath(this, anchor.path, component, anchor);
+		if (!found?.lines.length) return undefined;
+		const position = this.resolvePlace(anchor, found, component === undefined);
+		if (!position || !found.path) return position;
+		return { ...position, path: found.path, parent: found.parent };
+	}
+
+	private resolvePlace(anchor: Omit<ChildLinesAnchor, "component">, found: ChildLinesLeaf, isRebuilt = false) {
+		const { lines, component } = found;
+		const { place, textBefore } = anchor;
+		if (place.kind === "cell" || place.kind === "empty" || place.kind === "prefix") {
+			if (place.resolved.lines.deref() !== lines) {
+				const target = selectionPosition(component, found, { kind: "place", textBefore, place });
+				if (!target || target.place.prefixHash !== place.prefixHash) return undefined;
+				if (isRebuilt && !hasSameSpacing(place, target.place, component[LITERAL_TEXT])) return undefined;
+				place.resolved = target.place.resolved;
+			}
+			place.resolved.origin = found.col + (found.selectionX ?? 0);
+			place.resolved.column = found.column;
+			const { row, col } = place.resolved;
+			return { row: found.row + row, col: col === undefined ? undefined : found.col + col, component };
+		}
 		let index = 0;
 		let count = 0;
-		if (anchor.place.kind === "text") {
+		if (place.kind === "text") {
 			// The row holding the first character after the text above.
-			while (index < lines.length && count + countText(lines[index]!) <= anchor.textBefore) {
-				count += countText(lines[index]!);
+			while (index < lines.length) {
+				const next = count + countText(lines[index]);
+				if (next > textBefore) break;
+				count = next;
 				index++;
 			}
 		} else {
 			// The first row after the text above, then as many blank rows on as were above the anchor.
-			while (index < lines.length && count < anchor.textBefore) count += countText(lines[index++]!);
-			for (let blank = 0; blank < anchor.place.blankRowsAbove && index + 1 < lines.length; blank++) {
-				if (countText(lines[index + 1]!) > 0) break;
+			while (index < lines.length && count < textBefore) count += countText(lines[index++]);
+			for (let blank = 0; blank < place.blankRowsAbove && index + 1 < lines.length; blank++) {
+				if (countText(lines[index + 1]) > 0) break;
 				index++;
 			}
 		}
 		// Text cut off at this width (code blocks, tool output) can leave less text than was above the anchor.
-		return found.row + Math.min(index, Math.max(0, lines.length - 1));
+		return { row: found.row + Math.min(index, lines.length - 1), component };
 	}
 }
 
@@ -481,6 +740,8 @@ export class ChildLines {
  */
 export interface ChildLinesAnchor {
 	readonly path: readonly number[];
+	readonly occurrence?: number;
+	readonly parent?: ParentPath;
 	readonly component: Component;
 	/** Visible characters of the leaf child above the place, see countText. */
 	readonly textBefore: number;
@@ -488,29 +749,491 @@ export interface ChildLinesAnchor {
 	 * A row with text is found as the row holding the next character. A row without text, such as a blank line between
 	 * paragraphs, is found as the first row after the text above it, plus the blank rows that were above it.
 	 */
-	readonly place: { readonly kind: "text" } | { readonly kind: "blank"; readonly blankRowsAbove: number };
+	readonly place:
+		| { readonly kind: "text" }
+		| { readonly kind: "blank"; readonly blankRowsAbove: number }
+		| SelectionPlace;
+}
+
+export interface ChildLinesCell {
+	col: number;
+	boundary?: boolean;
+	columnGapEnd?: number;
+	/** Cells between a press in the margin before a stack row and `col`, the row's first source character. */
+	leadingGap?: number;
+	sourceStart?: boolean;
+}
+
+interface TableCell {
+	readonly row: number;
+	readonly column: number;
+}
+
+interface SelectionColumn {
+	x: number;
+	width: number;
+	descendants: number;
+}
+
+type SelectionPlace = {
+	readonly tableCell?: TableCell;
+	readonly prefixHash: number;
+	readonly source: SelectionSource;
+	resolved: {
+		lines: WeakRef<readonly string[]>;
+		row: number;
+		col?: number;
+		isMissing?: boolean;
+		origin?: number;
+		column?: SelectionColumn;
+	};
+} & (
+	| {
+			readonly kind: "cell";
+			readonly cellOffset: number;
+			readonly runOffset: number;
+			readonly spanningRun?: { firstRowLength: number; length: number };
+	  }
+	| { readonly kind: "prefix"; readonly index: number; readonly cellOffset: number; readonly blankRowsAbove: number }
+	| { readonly kind: "empty"; readonly blankRowsAbove: number }
+);
+
+export function tableCellColumns(row: SelectionRow, index: number, origin: number) {
+	const separators = row.generatedSeparatorColumns;
+	if (!separators || index < 0 || index > separators.length) return undefined;
+	return {
+		start: origin + (index > 0 ? separators[index - 1] + 2 : 0),
+		end: origin + (separators[index] ?? Number.POSITIVE_INFINITY) - (row.paddingBeforeSeparator?.[index] ?? 0),
+	};
+}
+
+function normalizeCellPadding(cell: ChildLinesCell, origin: number, metadata: SelectionRow | undefined): void {
+	if (cell.boundary || !metadata?.generatedSeparatorColumns) return;
+	const index = metadata.generatedSeparatorColumns.findIndex((separator) => origin + separator > cell.col);
+	const current = tableCellColumns(metadata, index, origin);
+	if (!current || cell.col < current.end) return;
+	cell.col = current.end;
+	cell.boundary = true;
+	if (index + 1 < metadata.generatedSeparatorColumns.length) {
+		const next = tableCellColumns(metadata, index + 1, origin);
+		if (next && next.start < next.end) cell.columnGapEnd = next.start;
+	}
+}
+
+export function selectionSourceStart(line: string, from: number, row?: SelectionRow, origin = 0): number | undefined {
+	const bars = selectionBarIndices(line, row, origin);
+	let col = 0;
+	let index = 0;
+	for (const { segment } of getGraphemeSegmenter().segment(line)) {
+		const count = segment.replace(/\s/g, "").length;
+		if (col >= from && count && !bars.includes(index)) return col;
+		index += count;
+		col += visibleWidth(segment);
+	}
+	return undefined;
+}
+
+const noSelectionBars: readonly number[] = [];
+
+function selectionBarIndices(line: string, metadata: SelectionRow | undefined, selectionX = 0): readonly number[] {
+	if (!metadata?.generatedSeparatorColumns?.length) return metadata?.prefixes ?? noSelectionBars;
+	const indices = [...metadata.prefixes];
+	let separator = 0;
+	let col = -selectionX;
+	let textBefore = 0;
+	for (const { segment } of getGraphemeSegmenter().segment(line)) {
+		if (col === metadata.generatedSeparatorColumns[separator]) {
+			indices.push(textBefore);
+			if (++separator === metadata.generatedSeparatorColumns.length) break;
+		}
+		col += visibleWidth(segment);
+		textBefore += segment.replace(/\s/g, "").length;
+	}
+	return indices;
+}
+
+interface SelectionSpan {
+	tableCell?: TableCell;
+	row: number;
+	line: string;
+	text: string;
+	barIndices: readonly number[];
+	firstBar: number;
+	start: number;
+	end: number;
+}
+
+function* selectionSpansInSourceOrder(
+	{ lines, selectionX }: SelectionLines,
+	rows: Component[typeof SELECTION_ROWS],
+): Generator<SelectionSpan> {
+	let cells: (SelectionSpan[] | undefined)[] | undefined;
+	let tableRow = 0;
+	for (let row = 0; row < lines.length; row++) {
+		const line = stripTerminalSequences(lines[row]);
+		const text = line.replace(/\s/g, "");
+		const metadata = rows?.get(row);
+		const barIndices = selectionBarIndices(line, metadata, selectionX);
+		const continues =
+			row + 1 < lines.length && metadata?.generatedSeparatorColumns && rows?.get(row + 1)?.generatedSeparatorColumns;
+		if (!metadata?.generatedSeparatorColumns) {
+			yield { row, line, text, barIndices, firstBar: 0, start: 0, end: text.length };
+			continue;
+		}
+
+		cells ??= [];
+		let cell = metadata.tableSeparatorsBefore ?? 0;
+		let firstBar = 0;
+		let start = 0;
+		for (let bar = metadata.prefixes.length; bar <= barIndices.length; bar++) {
+			const end = barIndices[bar] ?? text.length;
+			if (end > start) {
+				const fragments = cells[cell] ?? [];
+				fragments.push({ row, line, text, barIndices, firstBar, start, end });
+				cells[cell] = fragments;
+			}
+			cell++;
+			start = end;
+			firstBar = bar;
+		}
+		if (!continues) {
+			for (const [column, fragments] of cells.entries()) {
+				if (!fragments) continue;
+				const tableCell = { row: tableRow, column };
+				for (const fragment of fragments) {
+					fragment.tableCell = tableCell;
+					yield fragment;
+				}
+			}
+			tableRow++;
+			cells = undefined;
+		}
+	}
+}
+
+function selectionPosition(
+	component: Component,
+	output: SelectionLines,
+	target:
+		| { kind: "column"; row: number; cell: ChildLinesCell }
+		| { kind: "place"; textBefore: number; place: SelectionPlace },
+): { textBefore: number; place: SelectionPlace } | undefined {
+	let textBefore = 0;
+	let prefixHash = 0x811c9dc5;
+	let previous = 0;
+	let runOffset = 0;
+	let firstRowLength = 0;
+	let targetOffset = target.kind === "place" && target.place.kind === "cell" ? target.place.runOffset : 0;
+	let blankRowsAbove = 0;
+	const { lines, selectionX } = output;
+	const rows = component[SELECTION_ROWS];
+	const source: SelectionSource = { lines, selectionX, rows };
+	const isLiteral = component[LITERAL_TEXT];
+	const savedCell = target.kind === "place" ? target.place.tableCell : undefined;
+	const inTable = target.kind === "column" ? !!rows?.get(target.row)?.generatedSeparatorColumns : !!savedCell;
+	let previousCell: TableCell | undefined;
+	let hit: ReturnType<typeof textCell> | undefined;
+	const isDivider = target.kind === "place" && target.place.kind === "prefix";
+	const limit =
+		target.kind === "place" ? target.textBefore + Number(target.place.kind === "cell") : Number.POSITIVE_INFINITY;
+	let last: SelectionSpan | undefined;
+	let lastIndex = 0;
+	spans: for (const span of selectionSpansInSourceOrder(output, rows)) {
+		const { row, line, text, barIndices, firstBar, start, end, tableCell } = span;
+		if (inTable) {
+			if (!tableCell) continue;
+			if (savedCell && (savedCell.row !== tableCell.row || savedCell.column !== tableCell.column)) continue;
+			if (previousCell !== tableCell) {
+				previousCell = tableCell;
+				textBefore = 0;
+				previous = 0;
+				blankRowsAbove = 0;
+				prefixHash = 0x811c9dc5;
+			}
+		}
+		const cell = target.kind === "column" && row === target.row ? target.cell : undefined;
+		const metadata = rows?.get(row);
+		if (cell && !hit) {
+			hit = textCell(line, { kind: "column", col: cell.boundary ? cell.col - 1 : cell.col });
+			if (!cell.boundary && cell.col === hit.col + 1 && barIndices.includes(hit.textBefore)) {
+				const next = textCell(line, { kind: "text", textBefore: hit.textBefore + hit.length });
+				if (next.col > hit.col && !barIndices.includes(next.textBefore)) hit = next;
+			}
+		}
+		const selected = cell && hit;
+		const isDecoration = !isLiteral || metadata?.isDecoration;
+		if (isLiteral) previous = 0;
+		let bars = firstBar;
+		for (let index = start; index < end; index++) {
+			if (barIndices[bars] === index) {
+				const prefixIndex =
+					metadata?.generatedSeparatorColumns && bars >= metadata.prefixes.length
+						? bars + (metadata.tableSeparatorsBefore ?? 0)
+						: index;
+				bars++;
+				const saved =
+					target.kind === "place" &&
+					target.place.kind === "prefix" &&
+					target.textBefore === textBefore &&
+					target.place.blankRowsAbove === blankRowsAbove
+						? target.place
+						: undefined;
+				if (saved ? saved.index !== prefixIndex : selected?.textBefore !== index) {
+					if (isDivider) {
+						last = span;
+						lastIndex = index;
+					}
+					continue;
+				}
+				const position = selected ?? textCell(line, { kind: "text", textBefore: index });
+				const cellOffset = cell ? cell.col - position.col : (saved?.cellOffset ?? 0);
+				const resolved = { lines: new WeakRef(lines), row, col: Math.max(0, position.col + cellOffset) };
+				return {
+					textBefore,
+					place: {
+						kind: "prefix",
+						index: prefixIndex,
+						cellOffset,
+						blankRowsAbove,
+						tableCell,
+						prefixHash,
+						source,
+						resolved,
+					},
+				};
+			}
+			blankRowsAbove = 0;
+			const code = text.charCodeAt(index);
+			if (isDecoration && code === previous && code >= 0x2500 && code <= 0x259f) {
+				runOffset++;
+			} else {
+				if (textBefore === limit) break spans;
+				previous = code;
+				runOffset = 0;
+				firstRowLength = text.length - index;
+				prefixHash = Math.imul(prefixHash ^ code, 0x01000193);
+				textBefore++;
+			}
+			let cellOffset: number;
+			if (target.kind === "column") {
+				if (selected?.textBefore !== index) continue;
+				cellOffset = target.cell.col - selected.col;
+			} else {
+				last = span;
+				lastIndex = index;
+				if (textBefore - 1 !== target.textBefore || target.place.kind !== "cell") continue;
+				const saved = target.place.spanningRun;
+				if (runOffset === 0 && saved && firstRowLength !== saved.firstRowLength) {
+					targetOffset += remainingRun(output, rows, row, text, index) - saved.length;
+				}
+				if (runOffset !== targetOffset) continue;
+				cellOffset = target.place.cellOffset;
+			}
+			const position = selected ?? textCell(line, { kind: "text", textBefore: index });
+			if (position.textBefore !== index) return undefined;
+			for (let i = 1; i < position.length; i++) {
+				prefixHash = Math.imul(prefixHash ^ text.charCodeAt(index + i), 0x01000193);
+			}
+			const spanningRun =
+				target.kind === "column" && runOffset > index - bars
+					? { firstRowLength, length: runOffset + remainingRun(output, rows, row, text, index) }
+					: undefined;
+			const offset = index === 0 ? cellOffset : Math.max(0, cellOffset);
+			const resolved = { lines: new WeakRef(lines), row, col: Math.max(0, position.col + offset) };
+			return {
+				textBefore: textBefore - 1,
+				place: { kind: "cell", cellOffset, runOffset, spanningRun, tableCell, prefixHash, source, resolved },
+			};
+		}
+		if (end === text.length && text.length === barIndices.length) {
+			const isBlankTarget =
+				target.kind === "place" &&
+				target.place.kind === "empty" &&
+				target.textBefore === textBefore &&
+				target.place.blankRowsAbove === blankRowsAbove;
+			if (cell || isBlankTarget) {
+				const resolved = { lines: new WeakRef(lines), row };
+				return { textBefore, place: { kind: "empty", blankRowsAbove, tableCell, prefixHash, source, resolved } };
+			}
+		}
+		if (bars - firstBar === end - start) {
+			blankRowsAbove++;
+			previous = 0;
+		}
+	}
+	if (target.kind !== "place" || !last || textBefore !== limit) return undefined;
+	const { place } = target;
+	if (place.kind === "empty" || (place.kind === "cell" && place.spanningRun)) return undefined;
+	const { row, line, text, end } = last;
+	if (isDivider && !savedCell && !rows?.get(row)?.prefixes.length) return undefined;
+	const isFollowed = isDivider && lastIndex + 1 < end;
+	const nearest = textCell(line, { kind: "text", textBefore: isFollowed ? lastIndex + 1 : lastIndex });
+	let { col } = nearest;
+	if (place.kind === "cell") col += Math.max(0, place.cellOffset);
+	else if (!isFollowed) {
+		col += visibleWidth(text.slice(nearest.textBefore, nearest.textBefore + nearest.length));
+	}
+	const resolved = { lines: new WeakRef(lines), row, col, isMissing: isDivider };
+	return { textBefore: target.textBefore, place: { ...place, prefixHash, source, resolved } };
+}
+
+function hasSameSpacing(saved: SelectionPlace, rebuilt: SelectionPlace, isLiteral = false): boolean {
+	const before = spacedText(saved, isLiteral);
+	const after = spacedText(rebuilt, isLiteral);
+	let from = 0;
+	let to = 0;
+	while (from < before.length && to < after.length) {
+		if (before[from] === after[to]) {
+			from++;
+			to++;
+			continue;
+		}
+		const isRowBreak = before[from] === "\n" || after[to] === "\n";
+		while (/\s/.test(before[from])) from++;
+		while (/\s/.test(after[to])) to++;
+		if (!isRowBreak) return before[from] !== after[to];
+	}
+	return true;
+}
+
+function spacedText({ source, tableCell }: SelectionPlace, isLiteral: boolean): string {
+	let content = "";
+	for (const span of selectionSpansInSourceOrder(source, source.rows)) {
+		if (tableCell && (span.tableCell?.row !== tableCell.row || span.tableCell.column !== tableCell.column)) continue;
+		const isDecoration = !isLiteral || source.rows?.get(span.row)?.isDecoration;
+		let gap = "\n";
+		let textBefore = 0;
+		for (let index = 0; index < span.line.length && textBefore < span.end; index++) {
+			const char = span.line[index];
+			if (/\s/.test(char)) {
+				if (gap !== "\n") gap = isLiteral ? gap + char : " ";
+				continue;
+			}
+			const position = textBefore++;
+			if (position < span.start) continue;
+			if (span.barIndices.includes(position) || (isDecoration && char >= "\u2500" && char <= "\u259f")) {
+				gap = "\n";
+				continue;
+			}
+			content += gap + char;
+			gap = "";
+		}
+	}
+	return content;
+}
+
+function remainingRun(
+	{ lines, selectionX }: SelectionLines,
+	rows: Component[typeof SELECTION_ROWS],
+	row: number,
+	text: string,
+	index: number,
+): number {
+	const code = text.charCodeAt(index);
+	let length = 0;
+	while (index < text.length) {
+		while (index < text.length && text.charCodeAt(index) === code) {
+			index++;
+			length++;
+		}
+		if (index < text.length || ++row >= lines.length) break;
+		const line = stripTerminalSequences(lines[row]);
+		text = line.replace(/\s/g, "");
+		index = 0;
+		const barIndices = selectionBarIndices(line, rows?.get(row), selectionX);
+		while (barIndices[index] === index) index++;
+	}
+	return length;
+}
+
+function textCell(line: string, target: { kind: "column"; col: number } | { kind: "text"; textBefore: number }) {
+	let col = 0;
+	let textBefore = 0;
+	const cell = { col, textBefore, length: 0 };
+	for (const { segment } of getGraphemeSegmenter().segment(line)) {
+		const count = segment.replace(/\s/g, "").length;
+		if (count) {
+			if (target.kind === "column" && col > target.col && textBefore > 0) break;
+			cell.col = col;
+			cell.textBefore = textBefore;
+			cell.length = count;
+			textBefore += count;
+			if (target.kind === "text" && textBefore > target.textBefore) break;
+		}
+		col += visibleWidth(segment);
+	}
+	return cell;
+}
+
+interface ChildLinesLeaf extends SelectionLines {
+	column?: SelectionColumn;
+	parent?: ParentPath;
+	path?: readonly number[];
+	row: number;
+	col: number;
+	component: Component;
 }
 
 /** The first row and lines of the leaf child at `path`, when it is `component`. */
 function followPath(
 	childLines: ChildLines,
 	path: readonly number[],
-	component: Component,
-): { row: number; lines: readonly string[] } | undefined {
-	let current = childLines;
+	component: Component | undefined,
+	anchor?: Omit<ChildLinesAnchor, "component">,
+): ChildLinesLeaf | undefined {
+	let current: ChildLines | HorizontalLines = childLines;
+	const rebound: ParentPath[number][] | undefined = component ? undefined : [];
+	let moved: number[] | undefined;
 	let row = 0;
+	let col = 0;
+	let column: SelectionColumn | undefined;
 	for (let depth = 0; depth < path.length; depth++) {
-		const index = path[depth]!;
-		const entry = current.entries[index];
-		if (!entry) return undefined;
-		for (let previous = 0; previous < index; previous++) row += entryHeight(current.entries[previous]!);
-		if (depth === path.length - 1) {
-			return entry.kind === "lines" && current.children[index] === component
-				? { row, lines: entry.lines }
-				: undefined;
+		const isLeaf = depth === path.length - 1;
+		let index = path[depth];
+		if (component && anchor && depth > 0) {
+			const parent = anchor.parent?.[depth];
+			const expected = isLeaf ? component : parent?.component.deref();
+			const occurrence = isLeaf ? anchor.occurrence : parent?.occurrence;
+			if (!expected || occurrence === undefined) return undefined;
+			index = current.children.indexOf(expected);
+			for (let skip = 0; skip < occurrence && index >= 0; skip++) {
+				index = current.children.indexOf(expected, index + 1);
+			}
+			if (index !== path[depth]) {
+				moved ??= path.slice();
+				moved[depth] = index;
+			}
 		}
-		if (entry.kind !== "nested") return undefined;
-		current = entry.childLines;
+		let entry: ChildEntry;
+		if (current.kind === "columns") {
+			const region = current.columns.find(({ slot }) => slot === index);
+			if (!region || !region.width || !region.height) return undefined;
+			row += region.y;
+			col += region.x;
+			column = { x: col, width: region.width, descendants: path.length - depth - 1 };
+			entry = columnEntry(current, region);
+		} else {
+			entry = current.entries[index];
+			if (!entry) return undefined;
+			for (let previous = 0; previous < index; previous++) row += entryHeight(current.entries[previous]);
+		}
+		const child = current.children[index];
+		if (isLeaf) {
+			if (entry.kind === "nested" || (component && child !== component)) return undefined;
+			return {
+				row,
+				col,
+				lines: entry.lines,
+				selectionX: entry.selectionX,
+				column,
+				component: child,
+				path: rebound ? path : moved,
+				parent: rebound ?? anchor?.parent,
+			};
+		}
+		if (entry.kind === "lines") return undefined;
+		rebound?.push({ component: new WeakRef(child), occurrence: childOccurrence(current.children, index) });
+		current = entry.kind === "columns" ? entry : entry.childLines;
 	}
 	return undefined;
 }
@@ -534,18 +1257,18 @@ function countText(line: string): number {
 }
 
 function entryHeight(entry: ChildEntry): number {
-	return entry.kind === "lines" ? entry.lines.length : entry.childLines.height;
+	return entry.kind === "nested" ? entry.childLines.height : entry.lines.length;
 }
 
 /** Copy the lines of `entries` into `into` from `at` on, through nested containers; returns the next index. */
 function appendEntries(entries: readonly ChildEntry[], into: string[], at: number): number {
 	for (const entry of entries) {
-		if (entry.kind === "nested") {
-			at = appendEntries(entry.childLines.entries, into, at);
-			continue;
-		}
 		const part = entry.lines;
-		for (let index = 0; index < part.length; index++) into[at++] = part[index]!;
+		if (part) {
+			for (let index = 0; index < part.length; index++) into[at++] = part[index];
+		} else if (entry.kind === "nested") {
+			at = appendEntries(entry.childLines.entries, into, at);
+		}
 	}
 	return at;
 }
@@ -564,7 +1287,7 @@ function sameLines(a: readonly string[], b: readonly string[]): boolean {
  * them without joining them at this level. A subclass or instance with its own render(), or a render() patched onto
  * Container.prototype later (instrumentation), is read through render().
  */
-function isPlainContainer(component: Component): component is Container {
+export function isPlainContainer(component: Component): component is Container {
 	return component instanceof Container && component.render === containerRender;
 }
 
@@ -628,6 +1351,227 @@ export function renderChildLines(
 	return new ChildLines(width, children.slice(), entries);
 }
 
+interface HostOutput {
+	host: WeakRef<Component>;
+	lines: WeakRef<readonly string[]>;
+	width: number;
+}
+
+interface RenderOutput {
+	host: Component;
+	lines: readonly string[];
+}
+
+interface RenderedHost {
+	host: WeakRef<Component>;
+	/** Row of the component's output where the host starts. */
+	y: number;
+	/** The host's lines are the component's whole output. */
+	isWhole: boolean;
+}
+
+interface ReturnedHosts {
+	hosts: readonly RenderedHost[];
+	renderedOutputs: readonly { host: WeakRef<Component>; lines: WeakRef<readonly string[]> }[];
+}
+
+const outputHosts = new WeakMap<readonly string[], WeakRef<Component>>();
+const renderedHosts = new WeakMap<Component, readonly RenderedHost[]>();
+const returnedHosts = new WeakMap<Component, WeakMap<readonly string[], ReturnedHosts>>();
+const candidateOutputs = new WeakMap<Component, readonly HostOutput[]>();
+const renderOutputs: RenderOutput[] = [];
+let renderDepth = 0;
+
+export function recordHostOutput<Lines extends readonly string[]>(host: Component, lines: Lines): Lines {
+	if (outputHosts.get(lines)?.deref() !== host) outputHosts.set(lines, new WeakRef(host));
+	return recordRenderOutput(host, lines);
+}
+
+/** Record `host` for the component rendering it, without taking the array over from the child that made it. */
+export function recordRenderOutput<Lines extends readonly string[]>(host: Component, lines: Lines): Lines {
+	if (renderDepth) renderOutputs.push({ host, lines });
+	return lines;
+}
+
+/** Keep the private outputs `component` rendered, to recognize a cached one when its host is not rendered again. */
+function rememberCandidates(component: Component, width: number, start: number): void {
+	const known = candidateOutputs.get(component);
+	const added: HostOutput[] = [];
+	for (let index = start; index < renderOutputs.length; index++) {
+		const { host, lines } = renderOutputs[index];
+		if (host === component) continue;
+		if (
+			known?.some(
+				(candidate) =>
+					candidate.width === width && candidate.lines.deref() === lines && candidate.host.deref() === host,
+			)
+		) {
+			continue;
+		}
+		added.push({ host: new WeakRef(host), lines: new WeakRef(lines), width });
+	}
+	if (!added.length) return;
+	const rendered = new Set(renderOutputs.slice(start).map(({ lines }) => lines));
+	const kept = (known ?? []).filter((candidate) => {
+		const host = candidate.host.deref();
+		const lines = candidate.lines.deref();
+		if (!host || !lines) return false;
+		if (candidate.width !== width || rendered.has(lines)) return true;
+		return !added.some((output) => output.host.deref() === host);
+	});
+	candidateOutputs.set(component, [...kept, ...added]);
+}
+
+function visibleText(lines: readonly string[]): string {
+	return `\n${lines.map((line) => stripTerminalSequences(line).trimEnd()).join("\n")}\n`;
+}
+
+type ReadText = (lines: readonly string[]) => string;
+
+function memoizeVisibleText(): ReadText {
+	const texts = new Map<readonly string[], string>();
+	return (lines) => {
+		const known = texts.get(lines);
+		if (known !== undefined) return known;
+		const text = visibleText(lines);
+		texts.set(lines, text);
+		return text;
+	};
+}
+
+/** The host whose lines are the whole output: empty when several match, undefined when none does. */
+function findWholeHost(
+	component: Component,
+	text: string,
+	height: number,
+	outputs: readonly RenderOutput[],
+	readText: ReadText,
+): readonly RenderedHost[] | undefined {
+	const hosts = new Set<Component>();
+	for (const { host, lines } of outputs) {
+		if (lines.length === height && readText(lines) === text) hosts.add(host);
+	}
+	if (!hosts.size) return undefined;
+	const [host] = hosts;
+	return hosts.size > 1 || host === component ? [] : [{ host: new WeakRef(host), y: 0, isWhole: true }];
+}
+
+/**
+ * The hosts whose lines are part of the output. Hosts with the same text count only when it appears once for each of
+ * them, and a slice shared by different hosts belongs to none.
+ */
+function findHostSlices(
+	component: Component,
+	text: string,
+	outputs: readonly RenderOutput[],
+	readText: ReadText,
+): RenderedHost[] {
+	const hostsByText = new Map<string, Set<Component>>();
+	for (const { host, lines } of outputs) {
+		const part = readText(lines);
+		if (!part.trim()) continue;
+		const hosts = hostsByText.get(part);
+		if (hosts) hosts.add(host);
+		else hostsByText.set(part, new Set([host]));
+	}
+	const slices: { host?: Component; from: number; to: number }[] = [];
+	for (const [part, hosts] of hostsByText) {
+		const starts: number[] = [];
+		for (let from = text.indexOf(part); from >= 0; from = text.indexOf(part, from + 1)) starts.push(from);
+		const ordered = hosts.size === starts.length ? [...hosts] : [];
+		for (const [index, from] of starts.entries()) {
+			slices.push({ host: ordered[index], from, to: from + part.length - 1 });
+		}
+	}
+	const found: RenderedHost[] = [];
+	for (const { host, from, to } of slices) {
+		if (!host || host === component) continue;
+		if (slices.some((other) => other.host !== host && other.from < to && other.to > from)) continue;
+		found.push({ host: new WeakRef(host), y: text.slice(0, from).split("\n").length - 1, isWhole: false });
+	}
+	return found;
+}
+
+function findRenderedHosts(
+	component: Component,
+	lines: readonly string[],
+	start: number,
+	returned: readonly RenderedHost[] | undefined,
+): readonly RenderedHost[] | undefined {
+	let owner: Component | undefined;
+	for (let index = renderOutputs.length - 1; index >= start && !owner; index--) {
+		if (renderOutputs[index].lines === lines) owner = renderOutputs[index].host;
+	}
+	owner ??= outputHosts.get(lines)?.deref();
+	if (owner) return owner === component ? undefined : [{ host: new WeakRef(owner), y: 0, isWhole: true }];
+	// Without any host rendered, equal text alone could be a replacement that is not a host.
+	if (renderOutputs.length === start || !lines.length) return undefined;
+	const remembered = candidateOutputs.get(component);
+	if (!remembered) return undefined;
+	const readText = memoizeVisibleText();
+	const text = readText(lines);
+	const rendered = renderOutputs.slice(start);
+	const whole = findWholeHost(component, text, lines.length, rendered, readText);
+	if (whole) return whole;
+	const slices = findHostSlices(component, text, rendered, readText);
+	if (!slices.length && returned?.length) return returned;
+	const cached = remembered.flatMap((output) => {
+		const host = output.host.deref();
+		const cachedLines = output.lines.deref();
+		return host && cachedLines ? [{ host, lines: cachedLines }] : [];
+	});
+	return findWholeHost(component, text, lines.length, cached, readText) ?? slices;
+}
+
+function hasNoNewOutput({ renderedOutputs }: ReturnedHosts, start: number): boolean {
+	const count = renderOutputs.length - start;
+	if (!count) return true;
+	return (
+		renderedOutputs.length === count &&
+		renderedOutputs.every(({ host, lines }, index) => {
+			const output = renderOutputs[start + index];
+			return host.deref() === output.host && lines.deref() === output.lines;
+		})
+	);
+}
+
+function updateRenderedHosts(component: Component, lines: readonly string[], start: number): void {
+	let returned = returnedHosts.get(component);
+	const saved = returned?.get(lines);
+	const isUnchanged = !!saved && hasNoNewOutput(saved, start);
+	const hosts = isUnchanged ? saved.hosts : findRenderedHosts(component, lines, start, saved?.hosts);
+	if (hosts?.length) renderedHosts.set(component, hosts);
+	else renderedHosts.delete(component);
+	if (isUnchanged || !hosts) return;
+	if (!returned) {
+		returned = new WeakMap();
+		returnedHosts.set(component, returned);
+	}
+	const renderedOutputs = renderOutputs
+		.slice(start)
+		.map((output) => ({ host: new WeakRef(output.host), lines: new WeakRef(output.lines) }));
+	returned.set(lines, { hosts, renderedOutputs });
+}
+
+export function renderComponent(component: Component, width: number): readonly string[] {
+	const start = renderOutputs.length;
+	renderDepth++;
+	try {
+		const lines = component.render(width);
+		rememberCandidates(component, width, start);
+		updateRenderedHosts(component, lines, start);
+		return lines;
+	} finally {
+		if (renderOutputs.length !== start) renderOutputs.length = start;
+		renderDepth--;
+	}
+}
+
+/** The private hosts whose lines are in the output `component` returned last. */
+export function getRenderedHosts(component: Component): readonly RenderedHost[] | undefined {
+	return renderedHosts.get(component);
+}
+
 /** Render one child into an entry, returning `previous` when its output is the same object as then. */
 function renderEntry(child: Component, width: number, previous: ChildEntry | undefined): ChildEntry {
 	if (isPlainContainer(child)) {
@@ -636,20 +1580,117 @@ function renderEntry(child: Component, width: number, previous: ChildEntry | und
 			? previous
 			: { kind: "nested", childLines };
 	}
-	const lines = child.render(width);
-	return previous?.kind === "lines" && previous.lines === lines ? previous : { kind: "lines", lines };
+	const lines = renderComponent(child, width);
+	if (previous?.lines === lines) return previous;
+	const entry = renderedEntry(child, width, lines, previous);
+	if (entry.kind !== "nested") return entry;
+	if (entry === previous && entry.lines && sameLines(entry.lines, lines)) return entry;
+	return { kind: "nested", childLines: entry.childLines, lines };
+}
+
+function renderedEntry(
+	child: Component,
+	width: number,
+	lines: readonly string[],
+	previous?: ChildEntry,
+	selectionX = 0,
+): ChildEntry {
+	const horizontal = child[HORIZONTAL_REGIONS]?.();
+	if (horizontal) {
+		const { children, regions } = horizontal;
+		const padding = Math.max(0, Math.floor((width - horizontal.width) / 2));
+		if (
+			previous?.kind === "columns" &&
+			previous.children.length === children.length &&
+			previous.columns.length === regions.length &&
+			children.every((component, index) => previous.children[index] === component) &&
+			regions.every(({ component, slot, x, y, width, height }, index) => {
+				const old = previous.columns[index];
+				return (
+					old.component === component &&
+					old.slot === slot &&
+					old.x === x + padding &&
+					old.y === y &&
+					old.width === width &&
+					old.height === height
+				);
+			}) &&
+			sameLines(previous.lines, lines)
+		) {
+			return previous;
+		}
+		const columns = regions.map((region) => (padding ? { ...region, x: region.x + padding } : region));
+		return { kind: "columns", lines, children: children.slice(), columns };
+	}
+	if (!lines.length) return { kind: "lines", lines };
+	const isLayoutPreserved = child[PRESERVES_CHILD_LAYOUT];
+	const cached = isLayoutPreserved || isPlainContainer(child) ? getRenderedChildLines(child) : undefined;
+	if (
+		cached?.width === width &&
+		cached.height === lines.length &&
+		(isLayoutPreserved || sameLines(cached.joinLines(), lines))
+	) {
+		return previous?.kind === "nested" && previous.childLines === cached
+			? previous
+			: { kind: "nested", childLines: cached };
+	}
+	const regions = cached?.regions(0) ?? child[VERTICAL_REGIONS]?.(lines.length);
+	if (!regions?.length) return { kind: "lines", lines, selectionX };
+	const prior = previous?.kind === "nested" ? previous.childLines : undefined;
+	const children: Component[] = [];
+	const entries: ChildEntry[] = [];
+	const top = regions[0]?.y ?? 0;
+	if (top > 0) {
+		children.push(child);
+		entries.push({ kind: "lines", lines: lines.slice(0, top) });
+	}
+	for (const [index, { component, x = 0, y, height, slot }] of regions.entries()) {
+		const end = Math.min(y + height, lines.length);
+		const old = prior?.children[children.length] === component ? prior.entries[children.length] : undefined;
+		children.push(component);
+		entries.push(renderedEntry(component, width, lines.slice(y, end), old, selectionX + x));
+		const next = Math.min(regions[index + 1]?.y ?? lines.length, lines.length);
+		if (slot !== undefined || next > end) {
+			children.push(child);
+			entries.push({ kind: "lines", lines: lines.slice(end, next) });
+		}
+	}
+	if (
+		previous &&
+		prior &&
+		prior.children.length === children.length &&
+		entries.every((entry, index) => {
+			const old = prior.entries[index];
+			return (
+				children[index] === prior.children[index] &&
+				(entry === old ||
+					(entry.kind === "lines" &&
+						old.kind === "lines" &&
+						entry.selectionX === old.selectionX &&
+						sameLines(entry.lines, old.lines)))
+			);
+		})
+	) {
+		return previous;
+	}
+	return { kind: "nested", childLines: new ChildLines(width, children, entries) };
 }
 
 /** Dispatch a mouse event to the child of a vertical child layout that covers its row. */
 export function dispatchMouseToChildLines(
 	layout: ChildLines,
 	event: TuiMouseEvent,
+	host?: Component & { children: readonly Component[] },
 ): TuiMouseDispatchResult | undefined {
+	const children = host?.children ?? layout.children;
 	let childY = 0;
 	for (let index = 0; index < layout.children.length; index++) {
 		const childHeight = entryHeight(layout.entries[index]!);
 		if (event.y >= childY && event.y < childY + childHeight) {
-			return dispatchMouseEvent(layout.children[index]!, { ...event, y: event.y - childY, height: childHeight });
+			const child = layout.children[index]!;
+			if (children[index] !== child && !children.includes(child)) return undefined;
+			const result = dispatchMouseEvent(child, { ...event, y: event.y - childY, height: childHeight });
+			return host && result ? forwardMouseResult(host, event, result) : result;
 		}
 		childY += childHeight;
 	}
@@ -690,13 +1731,11 @@ export class Container implements Component {
 			this.childLines?.width === event.width
 				? this.childLines
 				: renderChildLines(this.children, event.width, undefined);
-		const result = dispatchMouseToChildLines(layout, event);
-		if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
-		return result;
+		return dispatchMouseToChildLines(layout, event, this);
 	}
 
 	render(width: number): readonly string[] {
-		return this[RENDER_CHILD_LINES](width).joinLines();
+		return recordHostOutput(this, this[RENDER_CHILD_LINES](width).joinLines());
 	}
 
 	/**
@@ -839,7 +1878,7 @@ export function isViewportTUI(tui: TUI): tui is ViewportTUI {
 export abstract class TuiBase extends Container implements TUI {
 	abstract readonly mode: TuiMode;
 	public terminal: Terminal;
-	private focusedComponent: Component | null = null;
+	private keyboardFocus: KeyboardFocus = { component: null };
 	private inputListeners = new Set<TuiInputListener>();
 
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
@@ -967,24 +2006,23 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	getFocusedComponent(): Component | null {
-		return this.focusedComponent;
+		return this.keyboardFocus.component;
 	}
 
 	setFocus(component: Component | null): void {
-		this.setFocusInternal({ component, overlayFocusRestore: "clear" });
+		this.setFocusInternal({ component });
 	}
 
-	private setFocusInternal({
-		component,
-		overlayFocusRestore,
-	}: {
-		component: Component | null;
-		overlayFocusRestore: OverlayFocusRestorePolicy;
-	}): void {
+	protected isDetachedFocusTarget(_component: Component): boolean {
+		return false;
+	}
+
+	protected setFocusInternal(focus: KeyboardFocus, overlayFocusRestore: OverlayFocusRestorePolicy = "clear"): void {
 		// Focused components draw a cursor, so a focus change must not reuse earlier output.
 		this.contentChanged = true;
-		const previousFocus = this.focusedComponent;
-		let nextFocus = component;
+		const previous = this.keyboardFocus;
+		const previousFocus = previous.component;
+		let nextFocus = focus.component;
 		const previousFocusedOverlay = previousFocus
 			? this.overlayStack.find((entry) => entry.component === previousFocus && this.isOverlayVisible(entry))
 			: undefined;
@@ -1023,11 +2061,12 @@ export abstract class TuiBase extends Container implements TUI {
 			}
 		}
 
-		if (isFocusable(this.focusedComponent)) {
-			this.focusedComponent.focused = false;
+		if (isFocusable(previousFocus)) {
+			previousFocus.focused = false;
 		}
 
-		this.focusedComponent = nextFocus;
+		if (nextFocus && this.isDetachedFocusTarget(nextFocus)) nextFocus = null;
+		this.keyboardFocus = nextFocus === focus.component ? focus : { component: nextFocus };
 
 		if (isFocusable(nextFocus)) {
 			nextFocus.focused = true;
@@ -1037,6 +2076,7 @@ export abstract class TuiBase extends Container implements TUI {
 			? this.overlayStack.find((entry) => entry.component === nextFocus && this.isOverlayVisible(entry))
 			: undefined;
 		if (focusedOverlay) {
+			if (focusedOverlay.preFocus.component === previousFocus) focusedOverlay.preFocus = previous;
 			this.overlayFocusRestore = { status: "eligible", overlay: focusedOverlay };
 		}
 	}
@@ -1068,21 +2108,28 @@ export abstract class TuiBase extends Container implements TUI {
 
 	private isOverlayFocusAncestor(entry: OverlayStackEntry, component: Component): boolean {
 		const visited = new Set<Component>();
-		let current = entry.preFocus;
+		let current = entry.preFocus.component;
 		while (current && !visited.has(current)) {
 			visited.add(current);
 			if (current === component) return true;
-			current = this.overlayStack.find((overlay) => overlay.component === current)?.preFocus ?? null;
+			current = this.overlayStack.find((overlay) => overlay.component === current)?.preFocus.component ?? null;
 		}
 		return false;
 	}
 
 	private retargetOverlayPreFocus(removed: OverlayStackEntry): void {
 		for (const overlay of this.overlayStack) {
-			if (overlay !== removed && overlay.preFocus === removed.component) {
+			if (overlay !== removed && overlay.preFocus.component === removed.component) {
 				overlay.preFocus = removed.preFocus;
 			}
 		}
+	}
+
+	private restoreOverlayFocus(entry: OverlayStackEntry, policy: OverlayFocusRestorePolicy = "clear"): void {
+		const topVisible = this.getTopmostVisibleOverlay();
+		if (topVisible && topVisible !== entry) this.setFocus(topVisible.component);
+		else if (this.isDetachedKeyboardFallback(entry.preFocus)) this.setFocusInternal({ component: null }, policy);
+		else this.setFocusInternal(entry.preFocus, policy);
 	}
 
 	protected getMountedRoots(): readonly Component[] {
@@ -1093,7 +2140,7 @@ export abstract class TuiBase extends Container implements TUI {
 		return this.getMountedRoots().some((child) => this.containsComponent(child, component));
 	}
 
-	private containsComponent(root: Component, target: Component): boolean {
+	protected containsComponent(root: Component, target: Component, _height?: number): boolean {
 		if (root === target) return true;
 		if (!(root instanceof Container)) return false;
 		return root.children.some((child) => this.containsComponent(child, target));
@@ -1107,7 +2154,7 @@ export abstract class TuiBase extends Container implements TUI {
 		const entry: OverlayStackEntry = {
 			component,
 			...(options === undefined ? {} : { options }),
-			preFocus: this.focusedComponent,
+			preFocus: this.keyboardFocus,
 			hidden: false,
 			focusOrder: ++this.focusOrderCounter,
 		};
@@ -1128,10 +2175,7 @@ export abstract class TuiBase extends Container implements TUI {
 					this.retargetOverlayPreFocus(entry);
 					this.overlayStack.splice(index, 1);
 					// Restore focus if this overlay had focus
-					if (this.focusedComponent === component) {
-						const topVisible = this.getTopmostVisibleOverlay();
-						this.setFocus(topVisible?.component ?? entry.preFocus);
-					}
+					if (this.keyboardFocus.component === component) this.restoreOverlayFocus(entry);
 					if (this.overlayStack.length === 0) this.hideTerminalCursor();
 					this.requestRender();
 				}
@@ -1143,10 +2187,7 @@ export abstract class TuiBase extends Container implements TUI {
 				if (hidden) {
 					this.clearOverlayFocusRestoreFor(entry);
 					// If this overlay had focus, move focus to next visible or preFocus
-					if (this.focusedComponent === component) {
-						const topVisible = this.getTopmostVisibleOverlay();
-						this.setFocus(topVisible?.component ?? entry.preFocus);
-					}
+					if (this.keyboardFocus.component === component) this.restoreOverlayFocus(entry);
 				} else {
 					// Restore focus to this overlay when showing (if it's actually visible)
 					if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
@@ -1164,14 +2205,14 @@ export abstract class TuiBase extends Container implements TUI {
 				this.requestRender();
 			},
 			unfocus: (unfocusOptions) => {
-				const isFocused = this.focusedComponent === component;
+				const isFocused = this.keyboardFocus.component === component;
 				const restoreState = this.overlayFocusRestore;
 				const hasPendingRestore = restoreState.status !== "inactive" && restoreState.overlay === entry;
 				if (!isFocused && !hasPendingRestore) return;
 				if (
 					restoreState.status === "blocked" &&
 					restoreState.overlay === entry &&
-					this.focusedComponent === restoreState.blockedBy
+					this.keyboardFocus.component === restoreState.blockedBy
 				) {
 					if (unfocusOptions) {
 						this.overlayFocusRestore = {
@@ -1187,14 +2228,11 @@ export abstract class TuiBase extends Container implements TUI {
 					return;
 				}
 				this.clearOverlayFocusRestoreFor(entry);
-				if (isFocused || unfocusOptions) {
-					const topVisible = this.getTopmostVisibleOverlay();
-					const fallbackTarget = topVisible && topVisible !== entry ? topVisible.component : entry.preFocus;
-					this.setFocus(unfocusOptions ? unfocusOptions.target : fallbackTarget);
-				}
+				if (unfocusOptions) this.setFocus(unfocusOptions.target);
+				else if (isFocused) this.restoreOverlayFocus(entry);
 				this.requestRender();
 			},
-			isFocused: () => this.focusedComponent === component,
+			isFocused: () => this.keyboardFocus.component === component,
 			getBounds: () => {
 				if (!this.overlayStack.includes(entry) || !this.isOverlayVisible(entry) || !entry.bounds) return undefined;
 				return { ...entry.bounds };
@@ -1209,11 +2247,7 @@ export abstract class TuiBase extends Container implements TUI {
 		this.clearOverlayFocusRestoreFor(overlay);
 		this.retargetOverlayPreFocus(overlay);
 		this.overlayStack.pop();
-		if (this.focusedComponent === overlay.component) {
-			// Find topmost visible overlay, or fall back to preFocus
-			const topVisible = this.getTopmostVisibleOverlay();
-			this.setFocus(topVisible?.component ?? overlay.preFocus);
-		}
+		if (this.keyboardFocus.component === overlay.component) this.restoreOverlayFocus(overlay);
 		if (this.overlayStack.length === 0) this.hideTerminalCursor();
 		this.requestRender();
 	}
@@ -1231,25 +2265,29 @@ export abstract class TuiBase extends Container implements TUI {
 	/** Check if the focused component is a visible overlay */
 	protected isOverlayFocused(): boolean {
 		return this.overlayStack.some(
-			(entry) => entry.component === this.focusedComponent && this.isOverlayVisible(entry),
+			(entry) => entry.component === this.keyboardFocus.component && this.isOverlayVisible(entry),
 		);
 	}
 
 	/** Keep overlay containers as keyboard focus owners when a nested control is clicked. */
-	protected resolveMouseFocusTarget(component: Component): Component {
+	protected getVisibleOverlayOwner(component: Component): Component | undefined {
 		for (let index = this.overlayStack.length - 1; index >= 0; index--) {
 			const overlay = this.overlayStack[index]!;
-			if (this.isOverlayVisible(overlay) && this.containsComponent(overlay.component, component)) {
+			if (
+				this.isOverlayVisible(overlay) &&
+				this.containsComponent(overlay.component, component, overlay.bounds?.height)
+			) {
 				return overlay.component;
 			}
 		}
-		return component;
+		return undefined;
 	}
 
 	/** Dispatch to the visually topmost overlay under the pointer. */
 	protected dispatchMouseToOverlay(event: TuiMouseEvent): { hit: boolean; result?: TuiMouseDispatchResult } {
 		for (let index = this.renderedOverlayLayouts.length - 1; index >= 0; index--) {
 			const layout = this.renderedOverlayLayouts[index]!;
+			if (!this.overlayStack.includes(layout.entry) || !this.isOverlayVisible(layout.entry)) continue;
 			if (
 				event.screenX < layout.col ||
 				event.screenX >= layout.col + layout.width ||
@@ -1492,6 +2530,8 @@ export abstract class TuiBase extends Container implements TUI {
 		}, delay);
 	}
 
+	protected handleViewportInput?(data: string, resolveKeyboardOwner: () => boolean): { consume?: boolean } | undefined;
+
 	private handleTerminalInput(data: string): void {
 		if (this.consumeTerminalColorResponse(data)) {
 			return;
@@ -1499,6 +2539,18 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.consumeTerminalColorSchemeReport(data)) {
 			return;
 		}
+
+		let resolved: ResolvedKeyboardInput | undefined;
+		const viewport = this.handleViewportInput?.(data, () => {
+			if (this.keyboardFocus.fallback) {
+				const release = isKeyRelease(data);
+				const accepts = (owner: Component) => owner.capturesViewportInput && (!release || owner.wantsKeyRelease);
+				if (!this.hasKeyboardCandidate(accepts)) return !release;
+			}
+			resolved = this.resolveKeyboardOwner();
+			return !resolved || resolved.focus === this.keyboardFocus;
+		});
+		if (viewport?.consume) return;
 
 		if (this.inputListeners.size > 0) {
 			let current = data;
@@ -1530,23 +2582,17 @@ export abstract class TuiBase extends Container implements TUI {
 
 		// If focused component is an overlay, verify it's still visible
 		// (visibility can change due to terminal resize or visible() callback)
-		const focusedOverlay = this.overlayStack.find((o) => o.component === this.focusedComponent);
+		const focusedOverlay = this.overlayStack.find((o) => o.component === this.keyboardFocus.component);
 		if (focusedOverlay && !this.isOverlayVisible(focusedOverlay)) {
-			// Focused overlay is no longer visible, redirect to topmost visible overlay
-			const topVisible = this.getTopmostVisibleOverlay();
-			if (topVisible) {
-				this.setFocus(topVisible.component);
-			} else {
-				this.setFocusInternal({ component: focusedOverlay.preFocus, overlayFocusRestore: "preserve" });
-			}
+			this.restoreOverlayFocus(focusedOverlay, "preserve");
 		}
 
-		const focusIsOverlay = this.overlayStack.some((o) => o.component === this.focusedComponent);
+		const focusIsOverlay = this.overlayStack.some((o) => o.component === this.keyboardFocus.component);
 		if (!focusIsOverlay) {
 			const restoreState = this.getVisibleOverlayFocusRestore();
 			if (restoreState.status === "eligible") {
 				this.setFocus(restoreState.overlay.component);
-			} else if (restoreState.status === "blocked" && restoreState.blockedBy !== this.focusedComponent) {
+			} else if (restoreState.status === "blocked" && restoreState.blockedBy !== this.keyboardFocus.component) {
 				if (restoreState.resume.status === "restore-overlay") {
 					this.setFocus(restoreState.overlay.component);
 				} else {
@@ -1556,18 +2602,67 @@ export abstract class TuiBase extends Container implements TUI {
 			}
 		}
 
-		// Pass input to focused component (including Ctrl+C)
-		// The focused component can decide how to handle Ctrl+C
-		if (this.focusedComponent?.handleInput) {
-			// Filter out key release events unless component opts in
-			if (isKeyRelease(data) && !this.focusedComponent.wantsKeyRelease) {
-				return;
-			}
-			this.focusedComponent.handleInput(data);
+		const release = isKeyRelease(data);
+		if (release && this.keyboardFocus.fallback && !this.hasKeyboardCandidate((owner) => owner.wantsKeyRelease))
+			return;
+		resolved = this.resolveKeyboardOwner(resolved);
+		if (resolved && resolved.focus !== this.keyboardFocus) return;
+		const focused = this.keyboardFocus.component;
+		if (!focused || (release && !focused.wantsKeyRelease)) return;
+		const input = resolved ? resolved.input : focused.handleInput;
+		if (input) {
+			input.call(focused, data);
 			// Keyboard input is latency-sensitive. Avoid the throttled timer path,
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.
 			this.requestImmediateRender();
 		}
+	}
+
+	private hasKeyboardCandidate(accepts: (owner: Component) => boolean | undefined): boolean {
+		const { component, fallback } = this.keyboardFocus;
+		if (component && accepts(component)) return true;
+		for (let link = fallback; link; link = link.next) {
+			const target = link.target.deref();
+			if (!target || !this.isKeyboardChild(link, target)) break;
+			if (accepts(target)) return true;
+		}
+		return false;
+	}
+
+	private resolveKeyboardOwner(resolved?: ResolvedKeyboardInput): ResolvedKeyboardInput | undefined {
+		while (true) {
+			const focus = this.keyboardFocus;
+			const { component, fallback } = focus;
+			if (!component) return undefined;
+			if (this.isDetachedFocusTarget(component) || this.isDetachedKeyboardFallback(focus)) {
+				this.setFocus(null);
+				return undefined;
+			}
+			if (!fallback) return undefined;
+			if (resolved?.focus === focus) return resolved;
+			const input = component.handleInput;
+			if (input || this.keyboardFocus !== focus) return { focus, input };
+			const child = fallback.target.deref();
+			if (!child || !this.isKeyboardChild(fallback, child)) {
+				this.setFocus(null);
+				return undefined;
+			}
+			this.setFocusInternal({ component: child, fallbackFrom: fallback, fallback: fallback.next });
+			if (this.keyboardFocus.component !== child) return undefined;
+		}
+	}
+
+	private isDetachedKeyboardFallback({ component, fallback, fallbackFrom }: KeyboardFocus): boolean {
+		if (fallbackFrom) return !component || !this.isKeyboardChild(fallbackFrom, component);
+		return !!fallback && !!component && !this.isComponentMounted(component);
+	}
+
+	private isKeyboardChild(fallback: KeyboardFallback, child: Component): boolean {
+		const host = fallback.host.deref();
+		if (!host || !this.isComponentMounted(host)) return false;
+		const childHost = fallback.childHost ? fallback.childHost.deref() : host;
+		if (!childHost || (childHost !== host && !this.containsComponent(host, childHost))) return false;
+		return this.containsComponent(childHost, child) && this.isComponentMounted(child);
 	}
 
 	private consumeTerminalColorResponse(data: string): boolean {
@@ -1810,7 +2905,7 @@ export abstract class TuiBase extends Container implements TUI {
 			const { width, maxHeight } = this.resolveOverlayLayout(options, 0, termWidth, termHeight);
 
 			// Render component at calculated width
-			let overlayLines = this.resolveFakeCursors(component.render(width));
+			let overlayLines = this.resolveFakeCursors(renderComponent(component, width));
 
 			// Apply maxHeight if specified
 			if (maxHeight !== undefined && overlayLines.length > maxHeight) {

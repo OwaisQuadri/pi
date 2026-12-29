@@ -1,3 +1,4 @@
+import type { PagedDocument } from "./components/paged-document.ts";
 import type { Component } from "./tui.ts";
 
 export const LAYOUT_NODE = Symbol.for("@earendil-works/pi-tui/layout-node");
@@ -30,6 +31,11 @@ export interface ScrollLayoutState {
 	readonly overscroll: "chain" | "contain";
 	readonly viewportHeight: number;
 	getContentWidth(width: number): number;
+	layoutPages?(
+		width: number,
+		viewport: number,
+		isReusable: boolean,
+	): { document: PagedDocument; height: number } | undefined;
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void;
 }
 

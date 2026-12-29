@@ -2,9 +2,11 @@ import {
 	type ChildLines,
 	type Component,
 	dispatchMouseToChildLines,
+	recordHostOutput,
 	renderChildLines,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
+	VERTICAL_REGIONS,
 } from "../tui.ts";
 import { flattenLines, visibleWidth } from "../utils.ts";
 
@@ -77,6 +79,10 @@ export class Box implements Component {
 		}
 	}
 
+	[VERTICAL_REGIONS]() {
+		return this.render === Box.prototype.render ? this.childLines?.regions(this.paddingY, this.paddingX) : undefined;
+	}
+
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		const contentWidth = Math.max(1, event.width - this.paddingX * 2);
 		const contentY = event.y - this.paddingY;
@@ -87,7 +93,7 @@ export class Box implements Component {
 			this.childLines?.width === contentWidth
 				? this.childLines
 				: renderChildLines(this.children, contentWidth, undefined);
-		return dispatchMouseToChildLines(layout, { ...event, x: contentX, y: contentY, width: contentWidth });
+		return dispatchMouseToChildLines(layout, { ...event, x: contentX, y: contentY, width: contentWidth }, this);
 	}
 
 	render(width: number): readonly string[] {
@@ -110,7 +116,7 @@ export class Box implements Component {
 		// a long transcript; theme changes invalidate() instead.
 		const cache = this.cache;
 		if (cache?.childLines === childLines && cache.width === width) {
-			return cache.lines;
+			return recordHostOutput(this, cache.lines);
 		}
 
 		// Apply background and padding
@@ -136,7 +142,7 @@ export class Box implements Component {
 		flattenLines(result);
 		this.cache = { childLines, width, lines: result };
 
-		return result;
+		return recordHostOutput(this, result);
 	}
 
 	private applyBg(line: string, width: number): string {

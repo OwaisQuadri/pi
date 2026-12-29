@@ -1,16 +1,19 @@
 import {
 	type Component,
 	dispatchMouseEvent,
+	recordRenderOutput,
+	renderComponent,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
+	VERTICAL_REGIONS,
 } from "../tui.ts";
 
 export type MouseRegionHandler = (event: TuiMouseEvent) => TuiMouseEventResult | undefined;
 
 /** Adds mouse handling to an existing component without changing its rendering. */
 export class MouseRegion implements Component {
-	private readonly child: Component;
+	readonly child: Component;
 	private readonly onMouse: MouseRegionHandler;
 
 	constructor(child: Component, onMouse: MouseRegionHandler) {
@@ -18,8 +21,12 @@ export class MouseRegion implements Component {
 		this.onMouse = onMouse;
 	}
 
+	[VERTICAL_REGIONS](height: number) {
+		return this.render === MouseRegion.prototype.render ? [{ component: this.child, y: 0, height }] : undefined;
+	}
+
 	render(width: number): readonly string[] {
-		return this.child.render(width);
+		return recordRenderOutput(this, renderComponent(this.child, width));
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | TuiMouseEventResult | undefined {
