@@ -577,6 +577,32 @@ it("pagedDocument_reflowRemeasuresEvictedEmptyPages_duringReuse", () => {
 	assert.equal(start.lines[0], "wide");
 });
 
+for (const timing of ["pending", "painted"]) {
+	for (const { move, navigate } of [
+		{ move: "LineScroll", navigate: (view: ScrollView) => view.scrollBy(1) },
+		{ move: "NextPrompt", navigate: (view: ScrollView) => view.scrollToMatchingPageRow(1, /row/) },
+	]) {
+		it(`pagedDocument_${timing}StartThen${move}AfterEmptyPageFills_startsAtFilledPage`, () => {
+			const rows = Array.from({ length: 6 }, (_, i) => [`row ${i}`]);
+			const { body, view } = transcript(rows, true, 1);
+			const first = { render: (width: number) => (width > 10 ? ["wide"] : []), invalidate() {} };
+			body.children.unshift(new ScrollPage(1, () => new VStack([first])));
+			const top = (width: number) => renderLayoutFrame(view, width, 2, () => {}).lines[0].trimEnd();
+			assert.equal(top(10), "row 4");
+			view.scrollToStart();
+			assert.equal(top(10), "row 0");
+			view.scrollToEnd();
+			assert.equal(top(10), "row 4");
+			assert.equal(top(20), "row 4");
+			view.scrollToStart();
+			if (timing === "painted") assert.equal(top(20), "wide");
+			navigate(view);
+			assert.equal(top(20), "row 0");
+			assert.equal(view.scrollTop, 1);
+		});
+	}
+}
+
 it("pagedDocument_pendingPrompt_survivesAnAppendButNotAnAbsoluteScroll", () => {
 	const groups = Array.from({ length: 8 }, (_, i) => [`page ${i}`, "b", "c"]);
 	groups[2][0] = "\x1b]133;A\x07older prompt";
@@ -1509,6 +1535,67 @@ for (const outside of ["Before", "After"] as const) {
 				});
 			}
 		}
+	}
+}
+
+for (const state of ["Mounted", "Evicted"] as const) {
+	for (const drag of ["forward", "reverse"] as const) {
+		it(`pagedDocument_${drag}ContinuationMarginDragWhile${state}_excludesPrecedingRowOnReflow`, async () => {
+			const { tui, terminal, view, body, copied } = selectionTranscript(reflowGroups, 11);
+			tui.flash = () => {};
+			const page = new ScrollPage(2, () => {
+				const root = new Container();
+				const box = new Box(1, 0);
+				box.addChild(horizontalPair());
+				root.addChild(box);
+				return root;
+			});
+			body.children.unshift(page, new Text("after", 0, 0));
+			const [from, to] = drag === "forward" ? ["1;2", "5;2"] : ["5;2", "1;2"];
+			const highlighted = () => tui.getScreenLines().map((line) => highlightedSpans(line).join(""));
+			const assertNarrow = async () => {
+				const lines = tui.getScreenLines().map((line) => stripTerminalSequences(line).trimEnd());
+				assert.deepEqual(lines, [" alpha   X", " beta", "after"]);
+				assert.deepEqual(highlighted(), ["", " beta", ""]);
+				assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+				assert.equal(copied(), " beta");
+			};
+			tui.start();
+			try {
+				tui.renderNow();
+				view.scrollToStart();
+				tui.renderNow();
+				terminal.sendInput(`\x1b[<0;${from}M`);
+				terminal.sendInput(`\x1b[<32;${to}M`);
+				terminal.sendInput(`\x1b[<0;${to}m`);
+				tui.renderNow();
+				await assertNarrow();
+				if (state === "Evicted") {
+					view.scrollToEnd();
+					tui.renderNow();
+				}
+				assert.equal(page.isMounted, state === "Mounted");
+				terminal.resize(23, 3);
+				tui.renderNow();
+				assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+				assert.equal(copied().trim(), "beta");
+				assert.equal(page.isMounted, state === "Mounted");
+				if (state === "Evicted") {
+					view.scrollToStart();
+					tui.renderNow();
+				}
+				assert.match(stripTerminalSequences(tui.getScreenLines()[0]), /^ alpha beta +X *$/);
+				assert.deepEqual(
+					highlighted().map((line) => line.trim()),
+					["beta", "", ""],
+				);
+				terminal.resize(11, 3);
+				tui.renderNow();
+				await assertNarrow();
+			} finally {
+				tui.stop({ preserveScreen: true });
+			}
+		});
 	}
 }
 
@@ -2898,7 +2985,7 @@ function assertHiddenControl(
 		| "switchedHost",
 	createHost: () => PrivateHost = () => new Box(0, 0),
 	output: PrivateOutput = "direct",
-	renderMode: "fresh" | "cached" | "candidates" | "ambiguous" = "fresh",
+	renderMode: "fresh" | "cached" | "candidates" | "cachedCandidate" | "ambiguous" = "fresh",
 ) {
 	const { tui, terminal, body } = selectionTranscript([]);
 	const events: string[] = [];
@@ -2922,17 +3009,20 @@ function assertHiddenControl(
 	let activeHost = firstHost;
 	const delegate = privateDelegate(() => activeHost, output);
 	const ambiguous = renderMode === "ambiguous";
-	const candidate = renderMode === "candidates" || ambiguous ? createHost() : undefined;
+	const isCandidateCached = renderMode === "cachedCandidate";
+	const candidate = renderMode === "candidates" || isCandidateCached || ambiguous ? createHost() : undefined;
 	const replacementEvents: string[] = [];
 	const replacement = createControl(
 		() => (candidate && (!ambiguous || isVisible) ? ["replacement"] : controlLines),
 		replacementEvents,
 	);
-	const cacheHits = renderMode === "cached" ? cacheDelegateOutput(delegate) : undefined;
+	let cacheHits = renderMode === "cached" ? cacheDelegateOutput(delegate) : undefined;
 	if (candidate) {
 		candidate.addChild(replacement);
+		const candidateSource = privateDelegate(() => candidate, "direct");
+		if (isCandidateCached) cacheHits = cacheDelegateOutput(candidateSource);
 		delegate.render = (width) => {
-			const next = candidate.render(width);
+			const next = candidateSource.render(width);
 			const original = firstHost.render(width);
 			return privateOutput(activeHost === candidate ? next : original, output);
 		};
@@ -3065,6 +3155,10 @@ for (const { name, create } of [
 				assertHiddenControl("switchedHost", create, output, "candidates");
 			});
 
+			it(`pagedDocument_${scenario}CachedBesideFreshCandidate_routesInputOnlyToDisplayedHost`, () => {
+				assertHiddenControl("switchedHost", create, output, "cachedCandidate");
+			});
+
 			it(`pagedDocument_${scenario}AmbiguousCandidates_dropsFocusAndCaptureUntilDistinct`, () => {
 				assertHiddenControl("switchedHost", create, output, "ambiguous");
 			});
@@ -3162,7 +3256,7 @@ it("pagedDocument_dragCaptureBeforeEviction_rejectsDetachedRelease", () => {
 	}
 });
 
-it("pagedDocument_evictedControlInBoxOverlay_keepsCaptureOnlyWhileVisible", () => {
+function assertOverlayCapture(host: "box" | "privateDelegate") {
 	const { body, view, terminal, tui } = selectionTranscript();
 	const events: string[] = [];
 	const control = new MouseRegion(new Text("control", 0, 0), (event) => {
@@ -3183,7 +3277,8 @@ it("pagedDocument_evictedControlInBoxOverlay_keepsCaptureOnlyWhileVisible", () =
 		body.removeChild(page);
 		const box = new Box(0, 0);
 		box.addChild(new MouseRegion(control, () => undefined));
-		const overlay = tui.showOverlay(box, { row: 0, col: 0, width: 7 });
+		const content = host === "box" ? box : privateDelegate(() => box, "direct");
+		const overlay = tui.showOverlay(content, { row: 0, col: 0, width: 7 });
 		tui.renderNow();
 		events.length = 0;
 		terminal.sendInput("\x1b[<0;1;1M");
@@ -3200,6 +3295,14 @@ it("pagedDocument_evictedControlInBoxOverlay_keepsCaptureOnlyWhileVisible", () =
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
+}
+
+it("pagedDocument_evictedControlInBoxOverlay_keepsCaptureOnlyWhileVisible", () => {
+	assertOverlayCapture("box");
+});
+
+it("pagedDocument_evictedControlInPrivateDelegateOverlay_keepsCaptureOnlyWhileVisible", () => {
+	assertOverlayCapture("privateDelegate");
 });
 
 it("pagedDocument_searchBeforePaint_startsAtTheMeasuredScrollDestination", () => {
