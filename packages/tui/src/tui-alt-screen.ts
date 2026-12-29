@@ -2031,7 +2031,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const height = Math.max(1, this.terminal.rows);
 		const root = this.layoutRoot ?? this.implicitScrollView;
 		const requestViewRender = () => this.requestViewRender();
-		const reusableOutput = this.contentChanged ? undefined : this.currentLayout?.renderCache;
+		const unchangedFrameOutput = this.contentChanged ? undefined : this.currentLayout?.renderCache;
 		this.contentChanged = false;
 		const search = this.activeSearch?.query.trim() ? this.activeSearch : undefined;
 		const points = this.selectionPoints();
@@ -2060,7 +2060,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const pages = getScrollViewBox(frame, frame.primaryScrollView)?.pagedDocument;
 			return pages?.indexSearch(search.index) ? layout(frame.renderCache) : frame;
 		};
-		let nextLayout = layoutWithSearch(reusableOutput);
+		let nextLayout = layoutWithSearch(unchangedFrameOutput);
 		if (this.refreshSearch(nextLayout)) {
 			nextLayout = layoutWithSearch(nextLayout.renderCache);
 			if (

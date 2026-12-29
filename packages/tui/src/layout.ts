@@ -61,7 +61,7 @@ interface LayoutContext {
 	viewport: { width: number; height: number };
 	renderCache: LayoutRenderCache;
 	/** Output of an earlier frame with the same content; entries are copied into `renderCache` when used. */
-	reusableOutput: LayoutRenderCache | undefined;
+	unchangedFrameOutput: LayoutRenderCache | undefined;
 	requestRender: () => void;
 	primaryScrollView: ScrollView | undefined;
 }
@@ -83,7 +83,7 @@ function renderCached(context: LayoutContext, component: Component, width: numbe
 	}
 	let lines = widths.get(safeWidth);
 	if (!lines) {
-		lines = context.reusableOutput?.get(component)?.get(safeWidth) ?? renderComponent(component, safeWidth);
+		lines = context.unchangedFrameOutput?.get(component)?.get(safeWidth) ?? renderComponent(component, safeWidth);
 		widths.set(safeWidth, lines);
 	}
 	return lines;
@@ -148,7 +148,7 @@ function layoutComponent(
 		const pages =
 			height === undefined
 				? undefined
-				: node.state.layoutPages?.(contentWidth, height, context.reusableOutput !== undefined);
+				: node.state.layoutPages?.(contentWidth, height, context.unchangedFrameOutput !== undefined);
 		const previousScrollTop = node.state.scrollTop;
 		const childBox: LayoutBox = pages
 			? {
@@ -408,7 +408,7 @@ export function renderLayoutFrame(
 	width: number,
 	height: number,
 	requestRender: () => void,
-	reusableOutput?: LayoutRenderCache,
+	unchangedFrameOutput?: LayoutRenderCache,
 ): LayoutFrame {
 	const safeWidth = Math.max(1, Math.floor(width));
 	const safeHeight = Math.max(1, Math.floor(height));
@@ -416,7 +416,7 @@ export function renderLayoutFrame(
 	const context: LayoutContext = {
 		viewport: { width: safeWidth, height: safeHeight },
 		renderCache,
-		reusableOutput,
+		unchangedFrameOutput,
 		requestRender,
 		primaryScrollView: undefined,
 	};
