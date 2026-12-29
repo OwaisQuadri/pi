@@ -17,6 +17,7 @@ import {
 	TuiAltScreen,
 	type TuiMainScreen,
 	type TuiMainScreenRenderState,
+	VStack,
 } from "@earendil-works/pi-tui";
 import { assert, expect, it, onTestFinished, test, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
@@ -284,43 +285,51 @@ function brokenImageFixture() {
 	return { content, image, error, read };
 }
 
-type PreviewAction = (image: ImageContent, event: "click" | "input" | "drag" | "release", isExpanded: boolean) => void;
+type PreviewEvent = "click" | "input" | "drag" | "release";
+type PreviewAction = (image: ImageContent, event: PreviewEvent, isExpanded: boolean) => void;
+
+function previewControl(isExpanded: boolean, open: (event: PreviewEvent) => void) {
+	const container = new Container();
+	container.addChild({
+		render: () => [isExpanded ? "expanded preview" : "open preview"],
+		invalidate: () => {},
+		handleMouse(event) {
+			if (event.type === "press") return { capture: true, focus: true };
+			if (event.type === "click" || event.type === "drag" || event.type === "release") open(event.type);
+			return { handled: true };
+		},
+		handleInput: () => open("input"),
+	});
+	return container;
+}
 
 function imagePreview(open: PreviewAction) {
 	const { content, image, error, read } = brokenImageFixture();
 	function preview({ content }: Pick<CustomMessage, "content">, { expanded }: { expanded: boolean }) {
 		const picture = typeof content === "string" ? undefined : content.find((block) => block.type === "image");
 		assert.isDefined(picture);
-		const container = new Container();
-		container.addChild({
-			render: () => [expanded ? "expanded preview" : "open preview"],
-			invalidate: () => {},
-			handleMouse(event) {
-				if (event.type === "press") return { capture: true, focus: true };
-				if (event.type === "click" || event.type === "drag" || event.type === "release") {
-					open(picture, event.type, expanded);
-				}
-				return { handled: true };
-			},
-			handleInput: () => open(picture, "input", expanded),
-		});
-		return container;
+		return previewControl(expanded, (event) => open(picture, event, expanded));
 	}
 	const message: CustomMessage = { role: "custom", customType: "pictures", display: true, content, timestamp: 0 };
 	return { preview, message, content, image, error, read };
 }
 
-function imagePreviewFixture(kind: "customMessage" | "toolExecution", open: PreviewAction) {
+type PreviewKind = "customMessage" | "expandedCustomMessage" | "toolExecution";
+
+function imagePreviewFixture(kind: PreviewKind, open: PreviewAction, secondImage?: ImageContent) {
 	const { mode, session, getTool, terminal, ui, screen, click, pages } = historyFixture();
 	const { preview, message, content, image, error, read } = imagePreview(open);
-	if (kind === "customMessage") {
-		session.extensionRunner.getMessageRenderer.mockReturnValue(preview);
+	if (kind !== "toolExecution") {
+		session.extensionRunner.getMessageRenderer.mockReturnValue((message, options) =>
+			kind === "expandedCustomMessage" && !options.expanded ? undefined : preview(message, options),
+		);
 		const manager = SessionManager.inMemory();
 		manager.appendCustomMessageEntry(message.customType, content, message.display);
 		for (const prompt of prompts) manager.appendMessage(prompt);
 		session.sessionManager.buildContextEntries.mockImplementation(() => manager.buildContextEntries());
 		mode.renderSessionEntries(manager.buildContextEntries());
 	} else {
+		if (secondImage) content.push(secondImage);
 		getTool.mockReturnValue({ renderShell: "self", renderResult: preview });
 		mode.renderSessionEntries(entries(assistant(pictureCall), { ...result(pictureCall), content }, ...prompts));
 	}
@@ -335,16 +344,23 @@ it("customMessage_clickImageReadFails_findsWarningAfterEviction", () => checkPre
 
 it("customMessage_inputImageReadFails_findsWarningAfterRebuild", () => checkPreviewFailure("customMessage", "input"));
 
+it("customMessage_failedPreviewCollapsedAndEvicted_findsWarningInDefaultDisplay", () =>
+	checkPreviewFailure("expandedCustomMessage", "click"));
+
 it("toolExecution_clickImageReadFails_showsOneIndicator", () => checkPreviewFailure("toolExecution", "click"));
 
 it("toolExecution_inputImageReadFails_showsOneIndicator", () => checkPreviewFailure("toolExecution", "input"));
 
-function checkPreviewFailure(kind: "customMessage" | "toolExecution", interaction: "click" | "input") {
+function checkPreviewFailure(kind: PreviewKind, interaction: "click" | "input") {
 	const fixture = imagePreviewFixture(kind, (picture, event) => {
 		if (event === interaction) Buffer.from(picture.data, "base64").readUInt32BE(16);
 	});
 	const { mode, click, terminal, ui, screen, pages, image, read, error } = fixture;
-	click("open preview");
+	if (kind === "expandedCustomMessage") {
+		mode.setToolsExpanded(true);
+		ui.renderNow();
+	}
+	click(kind === "expandedCustomMessage" ? "expanded preview" : "open preview");
 	if (interaction === "input") {
 		expect(read).not.toHaveBeenCalled();
 		terminal.sendInput("p");
@@ -353,7 +369,11 @@ function checkPreviewFailure(kind: "customMessage" | "toolExecution", interactio
 	expect(screen()).toMatch(/before.*after/s);
 	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
 	expect(read).toHaveBeenCalledOnce();
-	if (kind === "customMessage") {
+	if (kind !== "toolExecution") {
+		if (kind === "expandedCustomMessage") {
+			mode.setToolsExpanded(false);
+			ui.renderNow();
+		}
 		ui.scrollToBottom();
 		ui.renderNow();
 		expect(pages()[0].isMounted).toBe(false);
@@ -364,10 +384,112 @@ function checkPreviewFailure(kind: "customMessage" | "toolExecution", interactio
 		searchHistory(terminal, "unavailable");
 		ui.renderNow();
 		expect(screen()).toContain("1/1");
+		if (kind === "expandedCustomMessage") expect(screen()).toContain("[pictures]");
 		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
 		expect(read).toHaveBeenCalledOnce();
 	}
 	expect(() => image.data).toThrow(error);
+}
+
+it("toolExecution_searchFindsColdPreview_readsKeyboardImageOnlyOnKey", () => {
+	const { mode, ui, getTool, click, screen, terminal } = historyFixture();
+	const { content, read } = brokenImageFixture();
+	read.mockReturnValue("QUJDRA==");
+	const input = vi.fn();
+	getTool.mockReturnValue({
+		renderShell: "self",
+		renderResult({ content }) {
+			const image = content.find((block) => block.type === "image");
+			assert.isDefined(image);
+			return {
+				render: () => ["open preview"],
+				invalidate: () => {},
+				handleMouse: () => ({ focus: true }),
+				get handleInput() {
+					const data = image.data;
+					return (key: string) => input(key, data);
+				},
+			};
+		},
+	});
+	mode.renderSessionEntries(entries(assistant(pictureCall), { ...result(pictureCall), content }, ...prompts));
+	ui.renderNow();
+	expect(screen()).toContain("request 99");
+	searchHistory(terminal, "open preview");
+	ui.renderNow();
+	expect(screen()).toContain("1/1");
+	terminal.sendInput("\x1b");
+	ui.renderNow();
+	click("open preview");
+	expect(read).not.toHaveBeenCalled();
+	terminal.sendInput("p");
+	expect(input).toHaveBeenCalledExactlyOnceWith("p", "QUJDRA==");
+	expect(read).toHaveBeenCalledOnce();
+});
+
+it("rebuildChatFromMessages_failedLivePreview_keepsOnlyItsWarningUntilRetry", async () => {
+	const fixture = await resumedHistoryFixture();
+	const { mode, ui, getTool, record, session, click, screen, terminal } = fixture;
+	const { preview, content, read } = imagePreview((picture, event) => {
+		if (event === "click") void picture.data;
+	});
+	getTool.mockReturnValue({ renderShell: "self", renderResult: preview });
+	session.settingsManager.setShowImages(false);
+	await record(assistant(pictureCall));
+	await finishLookup(fixture, pictureCall, { ...result(pictureCall), content });
+	ui.renderNow();
+	expect(read).not.toHaveBeenCalled();
+	click("open preview");
+	ui.renderNow();
+	expect(read).toHaveBeenCalledOnce();
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+
+	const other = { ...pictureCall, id: "other" };
+	await record(assistant(other));
+	await finishLookup(fixture, other, { ...result(other), content: [...content] });
+	session.settingsManager.setNotice("cacheMisses", !session.settingsManager.getNotices().cacheMisses);
+	mode.rebuildChatFromMessages();
+	ui.renderNow();
+	expect(screen().match(/open preview/g)).toHaveLength(2);
+	expect(screen()).toMatch(/open preview.*\[Image unavailable\].*open preview/s);
+	searchHistory(terminal, "unavailable");
+	ui.renderNow();
+	expect(screen()).toContain("1/1");
+	expect(read).toHaveBeenCalledOnce();
+	read.mockReturnValue("QUJDRA==");
+	click("open preview");
+	ui.renderNow();
+	expect(read).toHaveBeenCalledTimes(2);
+	expect(screen()).not.toContain("[Image unavailable]");
+	expect(screen()).toContain("No matches");
+});
+
+for (const failures of [1, 2]) {
+	it(`toolExecution_retryWith${failures}FailedImages_removesOnlyRecoveredWarningFromSearch`, () => {
+		const second = failures === 2 ? brokenImageFixture() : undefined;
+		const retry: PreviewAction = (picture, event) => {
+			if (event === "click") void picture.data;
+		};
+		const { click, ui, terminal, pages, screen, read } = imagePreviewFixture("toolExecution", retry, second?.image);
+		click("open preview");
+		ui.renderNow();
+		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(failures);
+		ui.scrollToBottom();
+		ui.renderNow();
+		expect(pages()[0].isMounted).toBe(false);
+		read.mockReturnValue("QUJDRA==");
+		searchHistory(terminal, "unavailable");
+		ui.renderNow();
+		expect(screen()).toContain(`/${failures}`);
+		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(failures);
+		expect(read).toHaveBeenCalledOnce();
+		click("open preview");
+		ui.renderNow();
+		expect(screen().match(/\[Image unavailable\]/g) ?? []).toHaveLength(failures - 1);
+		expect(screen()).toContain(second ? "1/1" : "No matches");
+		expect(read).toHaveBeenCalledTimes(2);
+		if (second) expect(second.read).toHaveBeenCalledOnce();
+	});
 }
 
 it("customMessage_focusedPreviewReplaced_stopsSendingKeysToOldChild", () => {
@@ -391,6 +513,51 @@ it("customMessage_focusedPreviewReplaced_stopsSendingKeysToOldChild", () => {
 	terminal.sendInput("p");
 	expect(input).toHaveBeenCalledWith(true, "QUJDRA==");
 });
+
+it("customMessage_previewRemovedDuringPress_rejectsKeysAndCapturedMouse", () => checkSelfRemoval("customMessage"));
+
+it("toolExecution_previewRemovedDuringPress_rejectsKeysAndCapturedMouse", () => checkSelfRemoval("toolExecution"));
+
+function checkSelfRemoval(kind: "customMessage" | "toolExecution") {
+	const { mode, ui, terminal, screen, pages, getTool, session } = historyFixture();
+	const events: string[] = [];
+	const stack = new VStack();
+	const control: Component = {
+		render: () => ["remove me"],
+		invalidate: () => {},
+		handleInput: (key) => events.push(key),
+		handleMouse(event) {
+			events.push(event.type);
+			if (event.type === "press") stack.removeChild(control);
+			return { focus: true, capture: true };
+		},
+	};
+	stack.addChild(control);
+	stack.addChild(new Text("remaining row", 0, 0));
+	if (kind === "customMessage") {
+		session.extensionRunner.getMessageRenderer.mockReturnValue(() => stack);
+		mode.renderSessionEntries(
+			entries(...prompts, { role: "custom", customType: "note", content: "text", display: true, timestamp: 0 }),
+		);
+	} else {
+		getTool.mockReturnValue({ renderShell: "self", renderResult: () => stack });
+		mode.renderSessionEntries(entries(...prompts, assistant(pictureCall), result(pictureCall)));
+	}
+	ui.setFocus(null);
+	ui.renderNow();
+	const row = ui.getScreenLines().findIndex((line) => line.includes("remove me")) + 1;
+	expect(row).toBeGreaterThan(0);
+	terminal.sendInput(`\x1b[<0;2;${row}M`);
+	ui.renderNow();
+	expect(pages().at(-1)?.isMounted).toBe(true);
+	expect(screen()).toContain("remaining row");
+	expect(screen()).not.toContain("remove me");
+	terminal.sendInput("p");
+	terminal.sendInput(`\x1b[<32;3;${row}M`);
+	terminal.sendInput(`\x1b[<0;3;${row}m`);
+	expect(ui.getFocusedComponent()).toBeNull();
+	expect(events).toEqual(["press"]);
+}
 
 function startPreviewDrag(ui: TuiAltScreen, terminal: VirtualTerminal) {
 	const row = ui.getScreenLines().findIndex((line) => line.includes("open preview")) + 1;
@@ -447,29 +614,45 @@ async function checkDirectPreviewReplacement(source: "short" | "tail") {
 	expect(events).toEqual(["new:release:QUJDRA==", "new:click:QUJDRA==", "new:input:QUJDRA=="]);
 }
 
-it("handleEvent_delayedPreviewHidden_dropsFocusAndCapture", () => checkDelayedPreview("hidden"));
+for (const kind of ["text", "eagerImage", "deferredImage"] as const) {
+	it(`handleEvent_${kind}PreviewHidden_dropsFocusAndCapture`, () => checkDelayedPreview(kind, "hidden"));
+	it(`handleEvent_${kind}PreviewEdited_waitsForNewClick`, () => checkDelayedPreview(kind, "edited"));
+	it(`handleEvent_${kind}PreviewUnchanged_keepsFocusAndCapture`, () => checkDelayedPreview(kind, "unchanged"));
+}
 
-it("handleEvent_delayedPreviewEdited_waitsForNewClick", () => checkDelayedPreview("edited"));
-
-it("handleEvent_delayedPreviewUnchanged_keepsFocusAndCapture", () => checkDelayedPreview("unchanged"));
-
-async function checkDelayedPreview(change: "hidden" | "edited" | "unchanged") {
+async function checkDelayedPreview(
+	kind: "text" | "eagerImage" | "deferredImage",
+	change: "hidden" | "edited" | "unchanged",
+) {
 	const paused = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const events: string[] = [];
 	const { preview, message, read } = imagePreview((picture, event) => events.push(`${event}:${picture.data}`));
 	const edited = brokenImageFixture();
-	read.mockReturnValue("QUJDRA==");
-	edited.read.mockReturnValue("RUZHSA==");
+	let editedContent: CustomMessage["content"] = edited.content;
+	if (kind === "text") {
+		message.content = "QUJDRA==";
+		editedContent = "RUZHSA==";
+	} else if (kind === "eagerImage") {
+		message.content = [{ type: "image", mimeType: "image/png", data: "QUJDRA==" }];
+		editedContent = [{ type: "image", mimeType: "image/png", data: "RUZHSA==" }];
+	} else {
+		read.mockReturnValue("QUJDRA==");
+		edited.read.mockReturnValue("RUZHSA==");
+	}
 	const { emit, ui, terminal, screen, click } = await liveHistoryFixture({
 		extensionFactories: [
 			(pi) => {
-				pi.registerMessageRenderer(message.customType, preview);
+				pi.registerMessageRenderer(message.customType, ({ content }, options) =>
+					typeof content === "string"
+						? previewControl(options.expanded, (event) => events.push(`${event}:${content}`))
+						: preview({ content }, options),
+				);
 				pi.on("message_end", async () => {
 					paused.resolve();
 					await release.promise;
 					if (change === "hidden") return { message: { ...message, display: false } };
-					if (change === "edited") return { message: { ...message, content: edited.content } };
+					if (change === "edited") return { message: { ...message, content: editedContent } };
 				});
 			},
 		],
@@ -573,6 +756,57 @@ it("renderSessionEntries_inlineBmpFails_keepsWarningWithImagesOffUntilSuccessful
 	expect(read).toHaveBeenCalledTimes(2);
 });
 
+it("toolExecution_callGetterReadsImageOnExpansion_keepsTextAndWarning", () => checkRendererGetter("renderCall"));
+
+it("toolExecution_resultGetterReadsImageOnExpansion_keepsTextAndWarning", () => checkRendererGetter("renderResult"));
+
+it("toolExecution_shellGetterRetainsImage_reusesShellForPaintAndInput", () => checkRendererGetter("renderShell"));
+
+function checkRendererGetter(property: keyof ToolRenderers) {
+	const { mode, ui, screen, click, getTool } = historyFixture();
+	const { content, read } = brokenImageFixture();
+	const previewClick = vi.fn();
+	let retained: ImageContent | undefined;
+	getTool.mockReturnValue({
+		get renderShell(): "self" {
+			if (property === "renderShell") void retained?.data;
+			return "self";
+		},
+		get renderCall() {
+			if (property === "renderCall") void retained?.data;
+			return () => new Text("custom call", 0, 0);
+		},
+		get renderResult(): ToolRenderers["renderResult"] {
+			if (property === "renderResult") void retained?.data;
+			return (result, { expanded }) => {
+				retained = result.content.find((block) => block.type === "image");
+				return previewControl(expanded, (event) => {
+					if (event === "click") previewClick(expanded);
+				});
+			};
+		},
+	});
+	mode.renderSessionEntries(entries(assistant(pictureCall), { ...result(pictureCall), content }));
+	ui.renderNow();
+	expect(screen()).toMatch(/custom call.*open preview/s);
+	expect(read).not.toHaveBeenCalled();
+	mode.setToolsExpanded(true);
+	ui.renderNow();
+	if (property === "renderShell") {
+		expect(screen()).toMatch(/^expanded preview/m);
+		click("expanded preview");
+		ui.renderNow();
+		expect(previewClick).toHaveBeenCalledExactlyOnceWith(true);
+		expect(screen()).not.toContain("[Image unavailable]");
+		expect(read).not.toHaveBeenCalled();
+		return;
+	}
+	expect(screen()).toMatch(/pictures.*before.*after/s);
+	expect(screen()).not.toMatch(/custom call|expanded preview/);
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+	expect(read).toHaveBeenCalledOnce();
+}
+
 it("toolExecution_callReadsUnavailableResultImage_fallsBackForBothRenderers", () => {
 	const { mode, ui, screen, getTool } = historyFixture();
 	const { content, read } = brokenImageFixture();
@@ -594,6 +828,54 @@ it("toolExecution_callReadsUnavailableResultImage_fallsBackForBothRenderers", ()
 	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
 	expect(read).toHaveBeenCalledOnce();
 });
+
+for (const source of ["callRender", "resultClick"]) {
+	it(`toolExecution_${source}ReadsRetainedPartialImage_keepsFinalTextAndWarning`, async () => {
+		const { mode, ui, getTool, click, screen, terminal } = historyFixture();
+		const { content, read } = brokenImageFixture();
+		type Context = ToolRenderContext<{ image?: ImageContent }>;
+		getTool.mockReturnValue({
+			renderCall(_args, _theme, { state, isPartial }: Context) {
+				if (isPartial || source !== "callRender") return new Text("pictures", 0, 0);
+				return { render: () => [state.image?.data ?? "waiting"], invalidate: () => {} };
+			},
+			renderResult(result, { isPartial, expanded }, _theme, { state }: Context) {
+				if (isPartial) state.image = result.content.find((block) => block.type === "image");
+				return previewControl(expanded, (event) => {
+					if (event === "click") void state.image?.data;
+				});
+			},
+		});
+		const tool = { toolName: pictureCall.name, toolCallId: pictureCall.id, args: pictureCall.arguments };
+		await mode.handleEvent({ type: "tool_execution_start", ...tool });
+		await mode.handleEvent({
+			type: "tool_execution_update",
+			...tool,
+			partialResult: { content, details: undefined },
+		});
+		ui.renderNow();
+		expect(read).not.toHaveBeenCalled();
+		await mode.handleEvent({
+			type: "tool_execution_end",
+			...tool,
+			result: { content: result(pictureCall, "final text").content, details: undefined },
+			isError: false,
+		});
+		ui.renderNow();
+		if (source === "resultClick") {
+			expect(read).not.toHaveBeenCalled();
+			click("open preview");
+			ui.renderNow();
+		}
+		expect(screen()).toContain("final text");
+		expect(screen()).not.toContain("before");
+		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+		searchHistory(terminal, "unavailable");
+		ui.renderNow();
+		expect(screen()).toContain("1/1");
+		expect(read).toHaveBeenCalledOnce();
+	});
+}
 
 it("renderSessionEntries_truncatedGrep_keepsFailedImageVisibleAndSearchable", () => checkBuiltInPreview("grep"));
 
@@ -1011,8 +1293,11 @@ async function checkSelectedLiveOutput(role: "assistant" | "toolResult") {
 	await checkSelectedOutput(fixture, role === "assistant" ? "response 16" : "result 16");
 }
 
-async function finishLookup({ emit, record }: Awaited<ReturnType<typeof resumedHistoryFixture>>, call: ToolCall) {
-	const output = result(call, "result 16");
+async function finishLookup(
+	{ emit, record }: Awaited<ReturnType<typeof resumedHistoryFixture>>,
+	call: ToolCall,
+	output = result(call, "result 16"),
+) {
 	const tool = { toolCallId: call.id, toolName: call.name };
 	await emit({ type: "tool_execution_start", ...tool, args: call.arguments });
 	await emit({
@@ -2038,6 +2323,57 @@ test("interactiveMode_invisibleHistory_leavesNoCompactionNoticeOrLeadingSpacer",
 
 const renderConditionalEntry: EntryRenderer = (_entry, { expanded }) =>
 	expanded ? new Text("conditional", 0, 0) : undefined;
+
+it("setToolsExpanded_conditionalRebuild_keepsActivePreviewInputUntilEviction", async () => {
+	const { mode, ui, terminal, session, getTool, pages, tools, screen } = historyFixture();
+	const events: PreviewEvent[] = [];
+	getTool.mockReturnValue({
+		renderShell: "self",
+		renderResult: (_result, _options, _theme, { lastComponent }) =>
+			lastComponent ?? previewControl(false, (event) => events.push(event)),
+	});
+	session.extensionRunner.getEntryRenderer.mockReturnValue(renderConditionalEntry);
+	const manager = SessionManager.inMemory();
+	manager.appendMessage(assistant(pictureCall));
+	manager.appendCustomEntry("note");
+	for (const prompt of prompts) manager.appendMessage(prompt);
+	mode.renderSessionEntries(manager.buildContextEntries());
+	ui.renderNow();
+	ui.scrollToTop();
+	ui.renderNow();
+	const tool = { toolCallId: pictureCall.id, toolName: pictureCall.name, args: pictureCall.arguments };
+	await mode.handleEvent({ type: "tool_execution_start", ...tool });
+	await mode.handleEvent({
+		type: "tool_execution_update",
+		...tool,
+		partialResult: { content: result(pictureCall, "partial").content, details: undefined },
+	});
+	ui.renderNow();
+	const active = tools(pages()[0])[0];
+	const drag = startPreviewDrag(ui, terminal);
+	expect(events).toEqual(["input", "drag"]);
+	mode.setToolsExpanded(true);
+	ui.renderNow();
+	expect(screen()).toContain("conditional");
+	expect(tools(pages()[0])[0]).toBe(active);
+	expect(ui.getFocusedComponent()).toBe(drag.focus);
+	drag.finish();
+	expect(events).toEqual(["input", "drag", "input", "drag", "release"]);
+
+	events.length = 0;
+	const interrupted = startPreviewDrag(ui, terminal);
+	expect(events).toEqual(["input", "drag"]);
+	events.length = 0;
+	ui.scrollToBottom();
+	ui.renderNow();
+	expect(pages()[0].isMounted).toBe(false);
+	ui.scrollToTop();
+	ui.renderNow();
+	expect(tools(pages()[0])[0]).toBe(active);
+	expect(ui.getFocusedComponent()).not.toBe(interrupted.focus);
+	interrupted.finish();
+	expect(events).toEqual([]);
+});
 
 it("setToolsExpanded_conditionalEntry_keepsSessionOutputAndWarning", async () => {
 	const { mode, ui, runtimeHost } = historyFixture();
