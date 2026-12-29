@@ -1426,16 +1426,30 @@ function visibleText(lines: readonly string[]): string {
 	return `\n${lines.map((line) => stripTerminalSequences(line).trimEnd()).join("\n")}\n`;
 }
 
+type ReadText = (lines: readonly string[]) => string;
+
+function memoizeVisibleText(): ReadText {
+	const texts = new Map<readonly string[], string>();
+	return (lines) => {
+		const known = texts.get(lines);
+		if (known !== undefined) return known;
+		const text = visibleText(lines);
+		texts.set(lines, text);
+		return text;
+	};
+}
+
 /** The host whose lines are the whole output: empty when several match, undefined when none does. */
 function findWholeHost(
 	component: Component,
 	text: string,
 	height: number,
 	outputs: readonly RenderOutput[],
+	readText: ReadText,
 ): readonly RenderedHost[] | undefined {
 	const hosts = new Set<Component>();
 	for (const { host, lines } of outputs) {
-		if (lines.length === height && visibleText(lines) === text) hosts.add(host);
+		if (lines.length === height && readText(lines) === text) hosts.add(host);
 	}
 	if (!hosts.size) return undefined;
 	const [host] = hosts;
@@ -1446,10 +1460,15 @@ function findWholeHost(
  * The hosts whose lines are part of the output. Hosts with the same text count only when it appears once for each of
  * them, and a slice shared by different hosts belongs to none.
  */
-function findHostSlices(component: Component, text: string, outputs: readonly RenderOutput[]): RenderedHost[] {
+function findHostSlices(
+	component: Component,
+	text: string,
+	outputs: readonly RenderOutput[],
+	readText: ReadText,
+): RenderedHost[] {
 	const hostsByText = new Map<string, Set<Component>>();
 	for (const { host, lines } of outputs) {
-		const part = visibleText(lines);
+		const part = readText(lines);
 		if (!part.trim()) continue;
 		const hosts = hostsByText.get(part);
 		if (hosts) hosts.add(host);
@@ -1489,18 +1508,19 @@ function findRenderedHosts(
 	if (renderOutputs.length === start || !lines.length) return undefined;
 	const remembered = candidateOutputs.get(component);
 	if (!remembered) return undefined;
-	const text = visibleText(lines);
+	const readText = memoizeVisibleText();
+	const text = readText(lines);
 	const rendered = renderOutputs.slice(start);
-	const whole = findWholeHost(component, text, lines.length, rendered);
+	const whole = findWholeHost(component, text, lines.length, rendered, readText);
 	if (whole) return whole;
-	const slices = findHostSlices(component, text, rendered);
+	const slices = findHostSlices(component, text, rendered, readText);
 	if (!slices.length && returned?.length) return returned;
 	const cached = remembered.flatMap((output) => {
 		const host = output.host.deref();
 		const cachedLines = output.lines.deref();
 		return host && cachedLines ? [{ host, lines: cachedLines }] : [];
 	});
-	return findWholeHost(component, text, lines.length, cached) ?? slices;
+	return findWholeHost(component, text, lines.length, cached, readText) ?? slices;
 }
 
 function hasNoNewOutput({ renderedOutputs }: ReturnedHosts, start: number): boolean {

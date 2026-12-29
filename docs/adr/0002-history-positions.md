@@ -16,7 +16,7 @@ Pi checks lifetime, geometry and output separately. A new mouse press requires t
 
 Geometry tells Pi where children appear. A wrapper can change their color without moving them. Pi can reuse the child layout, but it reuses the previous output only if the final styled lines still match.
 
-Before sending a key, drag or mouse release to the input owner, Pi checks the entire path of wrappers that display the control. A wrapper can copy or restyle the lines without changing the owner. If a wrapper replaces the control, the old control receives no more input, even if the text looks identical.
+Before sending a key, drag or mouse release to the input owner, Pi checks the entire path of wrappers that display the control. A wrapper can copy or restyle the lines without changing the owner. If a wrapper replaces the control, the old control receives no more input. There is one limit. When a wrapper still renders the old control but returns separate lines with the same text, Pi cannot tell those lines from a copy, so the old control keeps the input.
 
 ## Consequences
 
