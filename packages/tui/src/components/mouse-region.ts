@@ -1,6 +1,7 @@
 import {
 	type Component,
 	dispatchMouseEvent,
+	renderComponent,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
@@ -24,7 +25,7 @@ export class MouseRegion implements Component {
 	}
 
 	render(width: number): readonly string[] {
-		return this.child.render(width);
+		return renderComponent(this.child, width);
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | TuiMouseEventResult | undefined {

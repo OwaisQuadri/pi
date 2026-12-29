@@ -1,4 +1,4 @@
-import { compositeTuiLine, HORIZONTAL_REGIONS } from "../tui.ts";
+import { compositeTuiLine, HORIZONTAL_REGIONS, renderComponent } from "../tui.ts";
 import { visibleWidth } from "../utils.ts";
 import { allocateStackSizes, Stack, type StackChild, type StackOptions, visibleStackEntries } from "./stack.ts";
 
@@ -30,7 +30,7 @@ export class HStack extends Stack {
 		});
 		const widths = allocateStackSizes(entries, intrinsicWidths, safeWidth, this.gap);
 		const rendered = entries.map((entry, index) =>
-			widths[index] === 0 ? [] : entry.component.render(widths[index]!),
+			widths[index] === 0 ? [] : renderComponent(entry.component, widths[index]!),
 		);
 		const height = rendered.reduce((max, lines) => Math.max(max, lines.length), 0);
 		const result = Array.from({ length: height }, () => "");

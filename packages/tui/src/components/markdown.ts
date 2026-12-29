@@ -396,7 +396,7 @@ interface InlineStyleContext {
 type SelectionRows = Map<number, SelectionRow>;
 
 const ruleRow: SelectionRow = { prefixes: [], isDecoration: true };
-const quoteRow: SelectionRow = { prefixes: [0], isDecoration: false };
+const quoteRow: SelectionRow = { prefixes: [0], quoteContentStart: 2, isDecoration: false };
 
 function recordWrappedSelection(
 	rows: SelectionRows,
@@ -407,6 +407,9 @@ function recordWrappedSelection(
 	indent: number,
 	continuation?: SelectionRow,
 ): void {
+	if (indent && !continuation && metadata.quoteContentStart) {
+		metadata = { ...metadata, quoteContentStart: indent + metadata.quoteContentStart };
+	}
 	const columns = metadata.generatedSeparatorColumns;
 	if (!columns) {
 		rows.set(row, metadata);
@@ -948,7 +951,11 @@ export class Markdown implements Component {
 					if (selectionRows) {
 						const nested = nestedRows[row];
 						const metadata = nested
-							? { ...nested, prefixes: [0, ...nested.prefixes.map((bar) => bar + 1)] }
+							? {
+									...nested,
+									prefixes: [0, ...nested.prefixes.map((bar) => bar + 1)],
+									quoteContentStart: 2 + (nested.quoteContentStart ?? 0),
+								}
 							: quoteRow;
 						recordWrappedSelection(selectionRows, lines.length, metadata, styledLine, wrappedLines, 2, quoteRow);
 					}
