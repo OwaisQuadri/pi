@@ -1376,8 +1376,8 @@ it("pagedDocument_predecessorChildRemovedBeforeScroll_doesNotCopySpacedSuccessor
 
 async function assertKeyedPredecessor(change: "removed" | "unchanged" | "moved") {
 	const { tui, terminal, view, body, copied } = selectionTranscript();
-	const rows = [new Text("first", 0, 0), new Text("f i r s t", 0, 0)];
 	function createPage() {
+		const rows = [new Text("first", 0, 0), new Text("f i r s t", 0, 0)];
 		const page = new ScrollPage(2, () => {
 			const root = new Container();
 			const item = new Container();
@@ -1386,9 +1386,9 @@ async function assertKeyedPredecessor(change: "removed" | "unchanged" | "moved")
 			return root;
 		});
 		page.getItemKey = (index) => (page.children[index] ? "message" : undefined);
-		return page;
+		return { page, rows };
 	}
-	const page = createPage();
+	const { page, rows } = createPage();
 	body.children.unshift(page);
 	tui.start();
 	try {
@@ -1401,10 +1401,12 @@ async function assertKeyedPredecessor(change: "removed" | "unchanged" | "moved")
 		assert.match(tui.getScreenLines()[0], /page 0/);
 		assert.equal(page.isMounted, true);
 		if (change === "removed") rows.shift();
-		if (change === "moved") {
+		const destination = change === "moved" ? createPage().page : undefined;
+		if (destination) {
+			tui.flash = () => {};
 			page.mount().clear();
 			body.removeChild(page);
-			body.addChild(createPage());
+			body.addChild(destination);
 		}
 		view.scrollBy(3);
 		assert.equal(page.isMounted, false);
@@ -1412,6 +1414,13 @@ async function assertKeyedPredecessor(change: "removed" | "unchanged" | "moved")
 		assert.equal(await tui.copyActiveSelectionToClipboard(), change !== "removed");
 		assert.equal(copied(), change === "removed" ? "" : "first");
 		assert.equal(page.isMounted, false);
+		if (destination) {
+			assert.equal(destination.isMounted, false);
+			view.scrollToEnd();
+			tui.renderNow();
+			assert.equal(destination.isMounted, true);
+			assertHighlight(tui.getScreenLines()[1], "first");
+		}
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
