@@ -3,6 +3,7 @@ import { it } from "node:test";
 import { AltScreenSearchIndex } from "../src/alt-screen-search.ts";
 import { Box } from "../src/components/box.ts";
 import { HStack } from "../src/components/h-stack.ts";
+import { Markdown } from "../src/components/markdown.ts";
 import { MouseRegion } from "../src/components/mouse-region.ts";
 import { PagedDocument, ScrollPage } from "../src/components/paged-document.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
@@ -10,9 +11,10 @@ import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
 import { LAYOUT_NODE, type LayoutComponent } from "../src/layout-node.ts";
-import { Container, type TuiMouseEvent } from "../src/tui.ts";
+import { type Component, Container, type TuiMouseEvent } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
+import { defaultMarkdownTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 function transcript(groups: string[][], primary = true, estimate = 17) {
@@ -253,7 +255,8 @@ it("pagedDocument_endAfterPendingPrompt_matchesOrdinaryScrollOnAppend", () => {
 			renderLayoutFrame(view, 12, 2, () => {});
 			view.scrollToEnd();
 			renderLayoutFrame(view, 12, 2, () => {});
-			view.scrollToMatchingPageRow(-1, /prompt/);
+			if (content === ordinary) view.scrollTo(0);
+			else view.scrollToMatchingPageRow(-1, /prompt/);
 			view.scrollToEnd();
 			content.addChild(new Text("live", 0, 0));
 			return renderLayoutFrame(view, 12, 2, () => {}).lines;
@@ -874,6 +877,28 @@ it("pagedDocument_selectionEndsInsideWideCharacter_copiesWholeCharacterAfterWide
 	return assertLiteralSelection("paged", "───界");
 });
 
+it("pagedDocument_literalRunExtended_keepsSelectionOnOriginalRow", async () => {
+	for (const source of ["ordinary", "paged"]) {
+		const { tui, terminal, body, copied } = selectionTranscript([], 5);
+		const text = new Text("─────\n─────", 0, 0);
+		body.addChild(source === "ordinary" ? text : new ScrollPage(2, () => new VStack([text])));
+		tui.start();
+		try {
+			tui.renderNow();
+			terminal.sendInput("\x1b[<0;1;2M");
+			terminal.sendInput("\x1b[<0;5;2m");
+			tui.renderNow();
+			text.setText("─────\n─────\n─ ─ ─");
+			tui.renderNow();
+			assertHighlight(tui.getScreenLines()[1], "─────");
+			assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+			assert.equal(copied(), "─────", source);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	}
+});
+
 it("pagedDocument_ruleWidensAboveSelection_keepsTextBelowRule", async () => {
 	const { tui, terminal, body, copied } = selectionTranscript([], 10);
 	const content = new Container();
@@ -893,6 +918,139 @@ it("pagedDocument_ruleWidensAboveSelection_keepsTextBelowRule", async () => {
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
+});
+
+async function assertWidenedSelection(
+	state: "Mounted" | "Evicted",
+	fixture: { width: number; start: number; expected: string; create: () => Component },
+	wide = 20,
+) {
+	const { width, start, expected, create } = fixture;
+	const { tui, terminal, view, body, copied } = selectionTranscript(reflowGroups, width);
+	const page = new ScrollPage(2, () => {
+		const content = new Container();
+		content.addChild(create());
+		return content;
+	});
+	body.children.unshift(page);
+	tui.start();
+	try {
+		tui.renderNow();
+		view.scrollToStart();
+		tui.renderNow();
+		assert.equal(
+			stripTerminalSequences(tui.getScreenLines()[1])
+				.slice(start - 1)
+				.trimEnd(),
+			expected,
+		);
+		terminal.sendInput(`\x1b[<0;${start};2M`);
+		terminal.sendInput(`\x1b[<0;${start + expected.length - 1};2m`);
+		if (state === "Evicted") {
+			view.scrollToEnd();
+			tui.renderNow();
+		}
+		assert.equal(page.isMounted, state === "Mounted");
+		terminal.resize(wide, 3);
+		tui.renderNow();
+		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.equal(copied(), expected);
+		assert.equal(page.isMounted, state === "Mounted");
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+}
+
+for (const fixture of [
+	{
+		scenario: "ruleAboveLiteral",
+		width: 10,
+		start: 1,
+		expected: "───end",
+		create: () => ({ render: (columns: number) => ["─".repeat(columns), "───end"], invalidate() {} }),
+	},
+	{
+		scenario: "wrappedQuote",
+		width: 7,
+		start: 3,
+		expected: "fghij",
+		create: () => new Markdown("> abcde fghij", 0, 0, defaultMarkdownTheme),
+	},
+	{
+		scenario: "literalQuoteBorder",
+		width: 7,
+		start: 1,
+		expected: "│ fghij",
+		create: () => new Text("│ abcde\n│ fghij", 0, 0),
+	},
+]) {
+	for (const state of ["Mounted", "Evicted"] as const) {
+		it(`pagedDocument_${fixture.scenario}WidenedWhile${state}_copiesOnlySelectedText`, () => {
+			return assertWidenedSelection(state, fixture);
+		});
+	}
+}
+
+const listItemQuote = {
+	width: 24,
+	start: 5,
+	expected: "delta epsilon zeta",
+	create: () => new Markdown("- > alpha beta gamma delta epsilon zeta", 0, 0, defaultMarkdownTheme),
+};
+
+it("pagedDocument_listItemQuoteWidenedWhileMounted_copiesOnlySelectedText", () => {
+	return assertWidenedSelection("Mounted", listItemQuote, 48);
+});
+
+it("pagedDocument_listItemQuoteWidenedWhileEvicted_copiesOnlySelectedText", () => {
+	return assertWidenedSelection("Evicted", listItemQuote, 48);
+});
+
+async function assertHorizontalPadding(state: "mounted" | "evicted", from: number, to: number) {
+	const { tui, terminal, view, body, copied } = selectionTranscript(reflowGroups, 9);
+	const page = new ScrollPage(2, () => {
+		return new HStack([
+			{ component: new Text("alpha beta", 0, 0), basis: 0, grow: 1 },
+			{ component: new Text("X", 0, 0), basis: 1 },
+		]);
+	});
+	body.children.unshift(page);
+	tui.start();
+	try {
+		tui.renderNow();
+		view.scrollToStart();
+		tui.renderNow();
+		assert.equal(stripTerminalSequences(tui.getScreenLines()[0]), "alpha   X");
+		terminal.sendInput(`\x1b[<0;${from};1M`);
+		terminal.sendInput(`\x1b[<32;${to};1M`);
+		terminal.sendInput(`\x1b[<0;${to};1m`);
+		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.equal(copied(), "alpha");
+		if (state === "evicted") {
+			view.scrollToEnd();
+			tui.renderNow();
+		}
+		terminal.resize(21, 3);
+		tui.renderNow();
+		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.equal(copied(), "alpha");
+		assert.equal(page.isMounted, state === "mounted");
+		view.scrollToStart();
+		tui.renderNow();
+		const line = tui.getScreenLines()[0];
+		assert.match(stripTerminalSequences(line), /^alpha beta/);
+		assertHighlight(line, "alpha");
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+}
+
+it("pagedDocument_dragIntoHorizontalChildPadding_doesNotSelectUnwrappedWord", () => {
+	return assertHorizontalPadding("mounted", 1, 8);
+});
+
+it("pagedDocument_dragFromHorizontalChildPadding_doesNotSelectUnwrappedWordAfterEviction", () => {
+	return assertHorizontalPadding("evicted", 8, 1);
 });
 
 for (const scenario of ["paddedTripleClick", "dragIntoPadding"]) {
@@ -1016,38 +1174,56 @@ for (const scenario of ["emptyOrdinarySource", "emptyPage", "removedMountedPageC
 	});
 }
 
+function assertHighlight(line: string, expected: string) {
+	const highlight = line.match(/\x1b\[7m(.*?)\x1b\[27m/);
+	assert.ok(highlight);
+	assert.equal(stripTerminalSequences(highlight[1]), expected);
+}
+
 function selectFirstRow(terminal: VirtualTerminal, tui: TuiAltScreen) {
 	terminal.sendInput("\x1b[<0;1;1M");
 	terminal.sendInput("\x1b[<0;5;1m");
 	tui.renderNow();
-	assert.ok(tui.getScreenLines()[0].includes("\x1b[7mfirst\x1b[27m"));
+	assertHighlight(tui.getScreenLines()[0], "first");
 }
 
-async function assertSelectionAfterEviction(child: "removed" | "removedBeforeReset" | "unchanged") {
+async function assertSelectionAfterEviction(
+	child: "removed" | "removedBeforeReset" | "unchanged" | "removedPredecessor" | "removedSuccessor",
+) {
 	const { tui, terminal, view, body, document, copied } = selectionTranscript();
+	const isNeighbor = child === "removedPredecessor" || child === "removedSuccessor";
 	const content = new Container();
 	const first = new Text("first", 0, 0);
 	content.addChild(first);
-	content.addChild(new Text("other", 0, 0));
+	content.addChild(new Text(isNeighbor ? "f i r s t" : "other", 0, 0));
 	const page = new ScrollPage(2, () => {
-		if (child !== "removedBeforeReset") return content;
+		if (!isNeighbor && child !== "removedBeforeReset") return content;
 		const root = new Container();
 		for (const item of content.children) root.addChild(item);
 		return root;
 	});
-	body.children.unshift(page);
+	if (child === "removedSuccessor") {
+		body.addChild(page);
+		terminal.resize(20, 2);
+	} else body.children.unshift(page);
 	tui.start();
 	try {
 		tui.renderNow();
-		view.scrollToStart();
+		if (child !== "removedSuccessor") view.scrollToStart();
 		tui.renderNow();
 		selectFirstRow(terminal, tui);
-		if (child !== "unchanged") content.removeChild(first);
-		if (child === "removedBeforeReset") {
-			page.mount().removeChild(first);
-			document.resetLayout();
+		if (isNeighbor) {
+			view.scrollBy(child === "removedPredecessor" ? 2 : -3);
+			tui.renderNow();
+			assert.match(tui.getScreenLines()[0], /page/);
+			assert.equal(page.isMounted, true);
+			assert.equal(tui.hasActiveSelection(), true);
 		}
-		view.scrollToEnd();
+		if (child !== "unchanged") content.removeChild(first);
+		if (isNeighbor || child === "removedBeforeReset") page.mount().removeChild(first);
+		if (child === "removedBeforeReset") document.resetLayout();
+		if (isNeighbor) view.scrollBy(child === "removedPredecessor" ? 3 : -3);
+		else view.scrollToEnd();
 		tui.renderNow();
 		assert.equal(page.isMounted, false);
 		assert.equal(await tui.copyActiveSelectionToClipboard(), child === "unchanged");
@@ -1068,6 +1244,14 @@ it("pagedDocument_childRemovedBeforeResetAndEviction_doesNotCopySuccessorFromFre
 
 it("pagedDocument_unchangedChildAfterEviction_copiesOriginalSelection", () => {
 	return assertSelectionAfterEviction("unchanged");
+});
+
+it("pagedDocument_predecessorChildRemovedBeforeScroll_doesNotCopySpacedSuccessor", () => {
+	return assertSelectionAfterEviction("removedPredecessor");
+});
+
+it("pagedDocument_successorChildRemovedBeforeScroll_doesNotCopySpacedSuccessor", () => {
+	return assertSelectionAfterEviction("removedSuccessor");
 });
 
 for (const host of ["box", "paddedBox", "mouseRegion"]) {
@@ -1169,10 +1353,17 @@ it("pagedDocument_hiddenAndEmptyEntriesAppearBeforeColdSelection_keepsOriginalSt
 	}
 });
 
-async function assertRemovedStackChild(source: "ordinary" | "paged", next = "other", gap = 0) {
+async function assertRemovedStackChild(source: "ordinary" | "paged" | "pagedHorizontal", next = "other", gap = 0) {
 	const { tui, terminal, body } = selectionTranscript([]);
 	const first = new Text("first", 0, 0);
-	const stack = new VStack([first, new Text(next, 0, 0)], { gap });
+	const second = new Text(next, 0, 0);
+	const stack =
+		source === "pagedHorizontal"
+			? new HStack([
+					{ component: first, basis: 5 },
+					{ component: second, basis: 9 },
+				])
+			: new VStack([first, second], { gap });
 	const page = new ScrollPage(2 + gap, () => stack);
 	body.addChild(source === "ordinary" ? stack : page);
 	tui.start();
@@ -1182,7 +1373,7 @@ async function assertRemovedStackChild(source: "ordinary" | "paged", next = "oth
 		if (gap) assert.equal(stripTerminalSequences(tui.getScreenLines()[1]).trim(), "");
 		stack.removeChild(first);
 		tui.renderNow();
-		if (source === "paged") assert.equal(page.isMounted, true);
+		if (source !== "ordinary") assert.equal(page.isMounted, true);
 		assert.equal(stripTerminalSequences(tui.getScreenLines()[0]).trimEnd(), next);
 		assert.ok(!tui.getScreenLines()[0].includes("\x1b[7m"));
 		assert.equal(await tui.copyActiveSelectionToClipboard(), false);
@@ -1203,13 +1394,26 @@ it("pagedDocument_equalStackRowsWithGap_doesNotSelectIdenticalSuccessor", () => 
 	return assertRemovedStackChild("paged", "first", 1);
 });
 
-for (const occurrence of ["only", "second"]) {
+it("pagedDocument_removedHorizontalChild_doesNotSelectIdenticalSuccessor", () => {
+	return assertRemovedStackChild("pagedHorizontal", "first");
+});
+
+it("pagedDocument_removedHorizontalChild_doesNotCopySpacedSuccessor", () => {
+	return assertRemovedStackChild("pagedHorizontal", "f i r s t");
+});
+
+for (const occurrence of ["only", "second", "boxed"]) {
 	it(`pagedDocument_${occurrence}OccurrenceAfterSiblingRemoval_keepsSelection`, async () => {
 		const { tui, terminal, body, copied } = selectionTranscript([]);
 		const first = new Text("first", 0, 0);
 		const other = new Text("other", 0, 0);
-		const stack = new VStack([first, other]);
+		const stack = new VStack([first]);
 		if (occurrence === "second") stack.addChild(other);
+		if (occurrence === "boxed") {
+			const box = new Box(0, 0);
+			box.addChild(other);
+			stack.addChild(box);
+		} else stack.addChild(other);
 		const row = stack.children.length;
 		body.addChild(new ScrollPage(row, () => stack));
 		tui.start();
@@ -1522,12 +1726,12 @@ for (const scenario of ["evictedControlInOrdinaryView", "evictedControlInOverlay
 	});
 }
 
-it("pagedDocument_hiddenStackControl_rejectsKeysAndCapturedMouseUntilVisibleAgain", () => {
+function assertHiddenControl(host: "stack" | "container" | "ordinary" | "ordinaryGroup" | "private") {
 	const { tui, terminal, body } = selectionTranscript([]);
 	const events: string[] = [];
 	let isVisible = true;
 	const control = {
-		render: () => ["control"],
+		render: () => (isVisible || host === "stack" || host === "private" ? ["control"] : []),
 		invalidate() {},
 		handleInput: (key: string) => events.push(key),
 		handleMouse(event: TuiMouseEvent) {
@@ -1535,17 +1739,98 @@ it("pagedDocument_hiddenStackControl_rejectsKeysAndCapturedMouseUntilVisibleAgai
 			return { handled: true, focus: event.type === "press", capture: event.type === "press" };
 		},
 	};
+	const end = new Text("end", 0, 0);
+	const box = new Box(0, 0);
+	box.addChild(control);
+	const delegate = {
+		render: (width: number) => box.render(width),
+		invalidate: () => box.invalidate(),
+		handleMouse: (event: TuiMouseEvent) => box.handleMouse(event),
+	};
 	const page = new ScrollPage(2, () => {
-		return new VStack([{ component: control, visible: () => isVisible }, new Text("end", 0, 0)]);
+		if (host === "stack") return new VStack([{ component: control, visible: () => isVisible }, end]);
+		const content = new Container();
+		content.addChild(host === "private" ? delegate : control);
+		content.addChild(end);
+		return content;
 	});
+	body.addChild(page);
+	if (host === "ordinaryGroup") body.addChild(new ScrollPage(1, () => new VStack([new Text("tail", 0, 0)])));
+	const isOrdinary = host === "ordinary" || host === "ordinaryGroup";
+	tui.start();
+	try {
+		tui.renderNow();
+		terminal.sendInput("\x1b[<0;1;1M");
+		tui.renderNow();
+		terminal.sendInput("a");
+		assert.equal(tui.getFocusedComponent(), control);
+		isVisible = false;
+		if (host === "private") page.mount().removeChild(delegate);
+		if (isOrdinary) body.children.splice(0, 1, control, end);
+		tui.renderNow();
+		assert.match(tui.getScreenLines()[0], /end/);
+		assert.equal(page.isMounted, !isOrdinary);
+		terminal.sendInput("b");
+		terminal.sendInput("\x1b[<32;2;2M");
+		terminal.sendInput("\x1b[<0;2;2m");
+		assert.equal(tui.getFocusedComponent(), null);
+		assert.deepEqual(events, ["press", "a"]);
+		isVisible = true;
+		if (host === "private") page.mount().children.unshift(delegate);
+		tui.renderNow();
+		terminal.sendInput("\x1b[<0;1;1M");
+		tui.renderNow();
+		terminal.sendInput("c");
+		terminal.sendInput("\x1b[<32;2;2M");
+		terminal.sendInput("\x1b[<0;2;2m");
+		assert.deepEqual(events, ["press", "a", "press", "c", "drag", "release"]);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+}
+
+it("pagedDocument_hiddenStackControl_rejectsKeysAndCapturedMouseUntilVisibleAgain", () => {
+	assertHiddenControl("stack");
+});
+
+it("pagedDocument_zeroHeightContainerChild_rejectsKeysAndCapturedMouseUntilVisibleAgain", () => {
+	assertHiddenControl("container");
+});
+
+it("pagedDocument_privateHostRemoved_rejectsKeysAndCapturedMouseUntilRestored", () => {
+	assertHiddenControl("private");
+});
+
+it("pagedDocument_controlBecomesZeroHeightOrdinaryRow_rejectsKeysAndCapturedMouseUntilVisibleAgain", () => {
+	assertHiddenControl("ordinary");
+});
+
+it("pagedDocument_controlBecomesZeroHeightRowBesidePage_rejectsKeysAndCapturedMouseUntilVisibleAgain", () => {
+	assertHiddenControl("ordinaryGroup");
+});
+
+it("pagedDocument_controlRemovedDuringPress_rejectsKeysAndCapturedMouse", () => {
+	const { tui, terminal, body } = selectionTranscript([]);
+	const content = new VStack();
+	const events: string[] = [];
+	const control = {
+		render: () => ["control"],
+		invalidate() {},
+		handleInput: (key: string) => events.push(key),
+		handleMouse(event: TuiMouseEvent) {
+			events.push(event.type);
+			if (event.type === "press") content.removeChild(control);
+			return { handled: true, focus: true, capture: true };
+		},
+	};
+	content.addChild(control);
+	content.addChild(new Text("end", 0, 0));
+	const page = new ScrollPage(2, () => content);
 	body.addChild(page);
 	tui.start();
 	try {
 		tui.renderNow();
 		terminal.sendInput("\x1b[<0;1;1M");
-		terminal.sendInput("a");
-		assert.equal(tui.getFocusedComponent(), control);
-		isVisible = false;
 		tui.renderNow();
 		assert.match(tui.getScreenLines()[0], /end/);
 		assert.equal(page.isMounted, true);
@@ -1553,14 +1838,7 @@ it("pagedDocument_hiddenStackControl_rejectsKeysAndCapturedMouseUntilVisibleAgai
 		terminal.sendInput("\x1b[<32;2;2M");
 		terminal.sendInput("\x1b[<0;2;2m");
 		assert.equal(tui.getFocusedComponent(), null);
-		assert.deepEqual(events, ["press", "a"]);
-		isVisible = true;
-		tui.renderNow();
-		terminal.sendInput("\x1b[<0;1;1M");
-		terminal.sendInput("c");
-		terminal.sendInput("\x1b[<32;2;2M");
-		terminal.sendInput("\x1b[<0;2;2m");
-		assert.deepEqual(events, ["press", "a", "press", "c", "drag", "release"]);
+		assert.deepEqual(events, ["press"]);
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
@@ -1686,8 +1964,8 @@ it("pagedDocument_invalidateEvictedSource_refreshesActiveSearch", () => {
 	}
 });
 
-it("container_unchangedNestedStack_reusesLinesUntilAnEqualChildReplacesTheOriginal", () => {
-	const stack = new VStack([new Text("same", 0, 0)]);
+function assertNestedStackReuse(Stack: typeof VStack | typeof HStack) {
+	const stack = new Stack([new Text("same", 0, 0)]);
 	const root = new Container();
 	root.addChild(new VStack([stack]));
 	const before = root.render(20);
@@ -1697,12 +1975,20 @@ it("container_unchangedNestedStack_reusesLinesUntilAnEqualChildReplacesTheOrigin
 	const after = root.render(20);
 	assert.deepEqual(after, before);
 	assert.notEqual(after, before);
+}
+
+it("container_unchangedNestedStack_reusesLinesUntilAnEqualChildReplacesTheOriginal", () => {
+	assertNestedStackReuse(VStack);
 });
 
-it("pagedDocument_unchangedStackDuringSearch_doesNotRebuildColdPages", () => {
+it("container_unchangedNestedHStack_reusesLinesUntilAnEqualChildReplacesTheOriginal", () => {
+	assertNestedStackReuse(HStack);
+});
+
+function assertSearchStackReuse(Stack: typeof VStack | typeof HStack) {
 	const groups = Array.from({ length: 12 }, (_, i) => [`page ${i}`, "b", "c", "d"]);
 	const { view, body, created } = transcript(groups);
-	const stackPage = new ScrollPage(3, () => new VStack([new Text("needle\nb\nc", 0, 0)]));
+	const stackPage = new ScrollPage(3, () => new Stack([new Text("needle\nb\nc", 0, 0)]));
 	body.addChild(stackPage);
 	const terminal = new VirtualTerminal(80, 8);
 	const tui = new TuiAltScreen(terminal);
@@ -1723,6 +2009,14 @@ it("pagedDocument_unchangedStackDuringSearch_doesNotRebuildColdPages", () => {
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
+}
+
+it("pagedDocument_unchangedStackDuringSearch_doesNotRebuildColdPages", () => {
+	assertSearchStackReuse(VStack);
+});
+
+it("pagedDocument_unchangedHStackDuringSearch_doesNotRebuildColdPages", () => {
+	assertSearchStackReuse(HStack);
 });
 
 function assertSearchAfterRemount(replacement: string[]) {
@@ -1800,6 +2094,24 @@ it("pagedDocument_repeatedResets_reclaimOnlyTheNewViewport", () => {
 		assert.equal(frame.lines[0].trimEnd(), `page ${top / 3}`);
 		assert.ok(mounted.size <= 3);
 	}
+});
+
+it("pagedDocument_resetBetweenRelativeMoves_boundsMountsBeforePaint", () => {
+	const groups = Array.from({ length: 12 }, (_, i) => [`page ${i}`, "middle", "end"]);
+	const { view, document, body, mounted, peak } = transcript(groups, true, 3);
+	const end = renderLayoutFrame(view, 16, 3, () => {});
+	assert.equal(end.lines[0].trimEnd(), "page 11");
+	const displayed = body.children.at(-1);
+	assert.ok(displayed instanceof ScrollPage);
+	for (let i = 0; i < 10; i++) {
+		document.resetLayout();
+		assert.equal(view.scrollBy(-3), 0);
+		assert.equal(displayed.isMounted, true);
+	}
+	assert.ok(peak() <= 5, `peak before paint: ${peak()}`);
+	const frame = renderLayoutFrame(view, 16, 3, () => {});
+	assert.equal(frame.lines[0].trimEnd(), "page 1");
+	assert.ok(mounted.size <= 3);
 });
 
 it("pagedDocument_rebuildAfterLiveAppend_keepsMeasurementsBeforeTheChangedOrNewLastPage", () => {
