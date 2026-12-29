@@ -9,7 +9,7 @@ import {
 	type Focusable,
 	getCapabilities,
 	getImageDimensions,
-	getRenderedHost,
+	getRenderedHosts,
 	hyperlink,
 	imageFallback,
 	isFocusable,
@@ -368,9 +368,17 @@ class ImageRendererPage extends ScrollPage {
 
 	private rememberStructure(component: Component): void {
 		this.knownTargets.add(component);
-		const host = component instanceof MouseRegion ? component.child : getRenderedHost(component);
-		if (host) this.rememberStructure(host);
-		else if (component instanceof Container || component instanceof Box || component instanceof ScrollPage) {
+		if (component instanceof MouseRegion) {
+			this.rememberStructure(component.child);
+			return;
+		}
+		const hosts = getRenderedHosts(component);
+		for (const { host } of hosts ?? []) {
+			const hosted = host.deref();
+			if (hosted) this.rememberStructure(hosted);
+		}
+		if (hosts?.[0]?.isWhole) return;
+		if (component instanceof Container || component instanceof Box || component instanceof ScrollPage) {
 			for (const child of component.children) this.rememberStructure(child);
 		}
 	}
