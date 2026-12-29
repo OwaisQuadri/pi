@@ -322,6 +322,14 @@ function checkInlineImageRead(renderResult?: ToolRenderers["renderResult"]) {
 	expect(ui.getScreenLines().filter((line) => line.includes(PNG))).toHaveLength(1);
 }
 
+function searchHistory(terminal: VirtualTerminal, query: string) {
+	const previousKeybindings = getKeybindings();
+	setKeybindings(new KeybindingsManager({ "tui.altScreen.search": "ctrl+shift+f" }));
+	onTestFinished(() => setKeybindings(previousKeybindings));
+	terminal.sendInput("\x1b[102;6u");
+	terminal.sendInput(query);
+}
+
 function checkTruncatedImages(display: "inline" | "fallback") {
 	const first = imageFixture();
 	const second = imageFixture();
@@ -343,8 +351,7 @@ function checkTruncatedImages(display: "inline" | "fallback") {
 	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(2);
 	expect(screen()).not.toContain("[Image: [image/png] 1x1]");
 	if (display === "inline") expect(ui.getScreenLines().filter((line) => line.includes(PNG))).toHaveLength(1);
-	terminal.sendInput("\x1b[102;6u");
-	terminal.sendInput("unavailable");
+	searchHistory(terminal, "unavailable");
 	ui.renderNow();
 	expect(screen()).toMatch(/[12]\/2/);
 	terminal.sendInput("\x1b");
@@ -594,11 +601,7 @@ for (const display of ["inline", "fallback"]) {
 		expect(chat.children.find((child) => child instanceof ScrollPage)?.isMounted).toBe(false);
 		renders = 0;
 		getTool.mockReturnValue({ renderShell: "self", renderResult: renderer });
-		const previousKeybindings = getKeybindings();
-		setKeybindings(new KeybindingsManager({ "tui.altScreen.search": "ctrl+shift+f" }));
-		onTestFinished(() => setKeybindings(previousKeybindings));
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("unavailable");
+		searchHistory(terminal, "unavailable");
 		ui.renderNow();
 		expect(screen()).toContain("1/1");
 		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);

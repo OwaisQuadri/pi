@@ -361,8 +361,7 @@ function checkPreviewFailure(kind: "customMessage" | "toolExecution", interactio
 			mode.rebuildChatFromMessages();
 			ui.renderNow();
 		}
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("unavailable");
+		searchHistory(terminal, "unavailable");
 		ui.renderNow();
 		expect(screen()).toContain("1/1");
 		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
@@ -546,8 +545,7 @@ it("renderSessionEntries_inlineBmpFails_keepsWarningWithImagesOffUntilSuccessful
 	session.settingsManager.getShowImages.mockReturnValue(false);
 	read.mockReturnValue("QUJDRA==");
 	evict();
-	terminal.sendInput("\x1b[102;6u");
-	terminal.sendInput("unavailable");
+	searchHistory(terminal, "unavailable");
 	ui.renderNow();
 	expect(screen()).toContain("1/1");
 	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
@@ -616,8 +614,7 @@ function checkBuiltInPreview(name: "grep" | "read") {
 	expect(screen()).toContain("line 1");
 	expect(screen()).not.toContain("hidden line");
 	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
-	terminal.sendInput("\x1b[102;6u");
-	terminal.sendInput("unavailable");
+	searchHistory(terminal, "unavailable");
 	ui.renderNow();
 	expect(screen()).toContain("1/1");
 	terminal.sendInput("\x1b");
@@ -679,8 +676,7 @@ function checkImageCycle(name: "read" | "bash", scenario: "mounted" | "condition
 			ui.renderNow();
 			expect(pages().at(-1)?.isMounted).toBe(false);
 		}
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("unavailable");
+		searchHistory(terminal, "unavailable");
 		ui.renderNow();
 		expect(screen()).toContain("1/1");
 		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
