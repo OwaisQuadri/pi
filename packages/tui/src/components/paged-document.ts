@@ -266,6 +266,7 @@ export interface PageMarker extends Position {
 	col?: number;
 	anchor: Omit<ChildLinesAnchor, "component">;
 	leaf: WeakRef<Component>;
+	displayedChildren?: WeakSet<Component>;
 	item:
 		| { kind: "page"; source: WeakRef<ScrollPage>; root: WeakRef<Component>; key?: string }
 		| { kind: "ordinary"; source: WeakRef<Component>; occurrence: number; key?: string }
@@ -389,6 +390,50 @@ function columnRows(output: ChildLines, marker: PageMarker) {
 	while (first > 0 && rows?.get(first - 1)?.generatedSeparatorColumns) first--;
 	while (last + 1 < height && rows?.get(last + 1)?.generatedSeparatorColumns) last++;
 	return { start: marker.row - row + first, end: marker.row - row + last };
+}
+
+function displayedChildren({ parent }: PageMarker["anchor"]): WeakSet<Component> {
+	const displayed = new WeakSet<Component>();
+	for (const { component } of parent ?? []) {
+		const host = component.deref();
+		if (!(host instanceof Container || host instanceof Box)) continue;
+		for (const child of host.children) displayed.add(child);
+	}
+	return displayed;
+}
+
+function placeInRebuiltRow(
+	output: ChildLines,
+	place: PageMarker["anchor"],
+	leaf: Component,
+): PageMarker["anchor"] | undefined {
+	if (!place.parent) return undefined;
+	const parent = place.parent.slice();
+	let current = output;
+	for (let depth = 0; depth < parent.length; depth++) {
+		const index = place.path[depth];
+		const entry = current.entries[index];
+		if (entry?.kind !== "nested") return undefined;
+		const component = current.children[index];
+		const occurrence = current.children.slice(0, index).filter((child) => child === component).length;
+		parent[depth] = { component: new WeakRef(component), occurrence };
+		current = entry.childLines;
+		const saved = depth + 1 < parent.length ? parent[depth + 1].component.deref() : leaf;
+		if (saved && current.children.includes(saved)) return { ...place, parent };
+	}
+	return undefined;
+}
+
+function leadsToDisplayedSibling(
+	{ displayedChildren: displayed, anchor, leaf }: PageMarker,
+	found: { component: Component; parent?: PageMarker["anchor"]["parent"] },
+): boolean {
+	if (!displayed) return false;
+	if (found.component !== leaf.deref() && displayed.has(found.component)) return true;
+	return !!found.parent?.some(({ component }, depth) => {
+		const host = component.deref();
+		return !!host && host !== anchor.parent?.[depth]?.component.deref() && displayed.has(host);
+	});
 }
 
 function keyedSlot(source: ScrollPage, key: string, index: number): number {
@@ -685,7 +730,15 @@ export class PagedDocument extends Container {
 				key: this.getItemKey?.(child),
 			};
 		}
-		return { index, row, col: cell?.col, anchor, item, leaf: new WeakRef(component) };
+		return {
+			index,
+			row,
+			col: cell?.col,
+			anchor,
+			item,
+			leaf: new WeakRef(component),
+			displayedChildren: cell && displayedChildren(anchor),
+		};
 	}
 
 	private *ordinaryPositions(
@@ -793,9 +846,15 @@ export class PagedDocument extends Container {
 			key === undefined ? item === next : anchor.parent?.[0]?.component.deref() === output.children[path[0]];
 		const leaf = marker.leaf.deref();
 		if (isLeafRequired && !leaf) return undefined;
-		const place = path === anchor.path ? anchor : { ...anchor, path };
-		const position = output.positionOfPlace(place, isLeafRequired ? leaf : undefined);
-		if (!position) return undefined;
+		let place = path === anchor.path ? anchor : { ...anchor, path };
+		const rebuilt =
+			!isLeafRequired && leaf && marker.displayedChildren ? placeInRebuiltRow(output, place, leaf) : undefined;
+		let position = rebuilt && output.positionOfPlace(rebuilt, leaf);
+		if (rebuilt && position) place = rebuilt;
+		else {
+			position = output.positionOfPlace(place, isLeafRequired ? leaf : undefined);
+			if (!position || (!isLeafRequired && leadsToDisplayedSibling(marker, position))) return undefined;
+		}
 		marker.item = next;
 		marker.anchor = position.path ? { ...place, path: position.path, parent: position.parent } : place;
 		if (position.component !== leaf) marker.leaf = new WeakRef(position.component);
@@ -830,6 +889,8 @@ export class PagedDocument extends Container {
 			output ??= this.renderPage([content], index === undefined ? undefined : this.pages[index].output);
 			if (this.localRow(marker, index ?? marker.index, output, undefined, source) === undefined) {
 				marker.item = { kind: "removed" };
+			} else if (releasing && marker.displayedChildren) {
+				marker.displayedChildren = displayedChildren(marker.anchor);
 			}
 		}
 	}

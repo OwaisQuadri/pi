@@ -197,6 +197,14 @@ export class ToolExecutionComponent extends Container {
 		this.ui.requestRender();
 	}
 
+	get isExecutionStarted(): boolean {
+		return this.executionStarted;
+	}
+
+	get isArgsComplete(): boolean {
+		return this.argsComplete;
+	}
+
 	markExecutionStarted(): void {
 		this.executionStarted = true;
 		this.updateDisplay();
