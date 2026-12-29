@@ -50,6 +50,39 @@ function transcript(groups: string[][], primary = true, estimate = 17) {
 	return { body, document, view, created, mounted, peak: () => peak };
 }
 
+it("container_unchangedFramedRow_rendersAgainWithoutReadingItsText", () => {
+	let reads = 0;
+	const inner = new Container();
+	inner.addChild(new Text("first\nsecond", 0, 0));
+	const framed = (hasTitle: boolean): Component => {
+		let source: readonly string[] | undefined;
+		let output: string[] = [];
+		return {
+			render: (width) => {
+				const lines = inner.render(width);
+				if (lines === source) return output;
+				source = lines;
+				output = new Proxy(hasTitle ? ["", ...lines] : lines.map((line) => line.toUpperCase()), {
+					get(target, key) {
+						if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+						return Reflect.get(target, key);
+					},
+				});
+				return output;
+			},
+			invalidate: () => {},
+		};
+	};
+	for (const hasTitle of [true, false]) {
+		const root = new Container();
+		root.addChild(framed(hasTitle));
+		root.render(20);
+		reads = 0;
+		root.render(20);
+		assert.equal(reads, 0);
+	}
+});
+
 it("pagedDocument_fixedStretchRow_readsOnlyTheTailAndItsNeighbor", () => {
 	const groups = Array.from({ length: 30 }, (_, i) => [`page ${i}`, "b", "c"]);
 	const { view, created, mounted, peak } = transcript(groups);
