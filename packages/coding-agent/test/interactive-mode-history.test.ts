@@ -1263,7 +1263,8 @@ const renderProgress: MessageRenderer<{ status: string; values?: number[] }> = (
 };
 
 for (const edit of ["details", "imageCaption", "unchanged"] as const) {
-	it(`handleEvent_${edit}CustomPassThrough_keepsCurrentStatusAndLocalExpansion`, async () => {
+	const outcome = edit === "unchanged" ? "keepsCurrentStatusAndLocalExpansion" : "refreshesStatus";
+	it(`handleEvent_${edit}CustomPassThrough_${outcome}`, async () => {
 		const details = { status: "pending" };
 		const { image, read } = brokenImageFixture();
 		const picture = Object.assign(image, { caption: "pending" });
