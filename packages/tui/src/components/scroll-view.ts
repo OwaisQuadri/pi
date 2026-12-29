@@ -1,5 +1,12 @@
 import { LAYOUT_NODE, type ScrollLayoutNode } from "../layout-node.ts";
-import { type ChildLines, type ChildLinesAnchor, type Component, Container, getRenderedChildLines } from "../tui.ts";
+import {
+	type ChildLines,
+	type ChildLinesAnchor,
+	type Component,
+	Container,
+	getRenderedChildLines,
+	renderComponent,
+} from "../tui.ts";
 import { PagedDocument } from "./paged-document.ts";
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
@@ -316,7 +323,7 @@ export class ScrollView extends Container {
 
 	override render(width: number): readonly string[] {
 		const contentWidth = this.getContentWidth(width);
-		const lines = this.child.render(contentWidth);
+		const lines = renderComponent(this.child, contentWidth);
 		return contentWidth === width ? lines : lines.map((line) => `${line} `);
 	}
 

@@ -54,6 +54,7 @@ import {
 	type OverlayHandle,
 	retargetMouseEvent,
 	SELECTION_ROWS,
+	selectionSourceStart,
 	TuiBase,
 	type TuiMouseButton,
 	type TuiMouseDispatchResult,
@@ -119,7 +120,7 @@ interface SelectionRange {
 }
 
 interface SelectionSpan extends SelectionRange {
-	gapBefore?: { width: number; separator?: number; newLine?: boolean };
+	gapBefore?: { width: number; newLine?: boolean };
 	trailingDividers?: boolean;
 	skipColumns?: { start: boolean; end: boolean };
 }
@@ -249,7 +250,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private selectionInitialRange?: SelectionRange;
 	private selectionSpans?: SelectionSpan[];
 	private lastClick?: ClickTarget;
-	private selectionDragPointer?: { x: number; y: number; scrollTop?: number; autoScrolled?: boolean };
+	private selectionDragPointer?: { x: number; y: number; scrollTop?: number };
+	private selectionAutoScrollPending = false;
 	private selectionAutoScrollDirection: -1 | 0 | 1 = 0;
 	private selectionAutoScrollTimer?: NodeJS.Timeout;
 	private selectionPressActive = false;
@@ -1435,7 +1437,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.stopSelectionAutoScroll();
 			return;
 		}
-		pointer.autoScrolled = true;
+		this.selectionAutoScrollPending = true;
 		this.requestViewRender();
 	}
 
@@ -1522,6 +1524,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		this.stopSelectionAutoScroll();
 		this.selectionPressActive = true;
+		this.selectionAutoScrollPending = false;
 		const word = this.getWordSelection(point);
 		const clickCount = this.getClickCount(point, word);
 		const range = clickCount === 2 ? word : clickCount === 3 ? this.getLineSelection(point) : undefined;
@@ -1602,36 +1605,32 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const last = to?.pageMarker?.row ?? columns.end;
 		const spans: SelectionSpan[] = [];
 		rows: for (let row = first; row <= last; row++) {
-			const cell = (col: number, boundary?: true) => {
-				const point: SelectionPoint = { row: origin + row, scrollView: endpoint.scrollView, col, boundary };
+			const cell = (col: number, kind: "source" | "boundary" | "exact") => {
+				const point: SelectionPoint = { row: origin + row, scrollView: endpoint.scrollView, col };
+				if (kind === "boundary") point.boundary = true;
+				if (kind === "source") point.sourceStart = true;
 				point.pageMarker = columns.anchorAt(row, point);
 				return point.pageMarker && point;
 			};
 			const line = stripTerminalSequences(columns.lineAt(row)).trimEnd();
 			const width = visibleWidth(line);
-			let start = row === first && from ? from : cell(0);
-			const end = row === last && to ? to : cell(width, true);
-			if (!start || !end) return [];
-			let gapBefore: SelectionSpan["gapBefore"];
-			const leading = start.pageMarker && selectionColumnBreak(start.pageMarker, "before");
-			if (leading?.width && leading.col === start.col && (row !== first || !from)) {
-				const after = leading.col + leading.width;
-				const content = width - visibleWidth(sliceByColumn(line, after, width - after, true).trimStart());
-				if (content < end.col || (content === end.col && !end.boundary)) {
-					gapBefore = { width: content - start.col, separator: 0, newLine: true };
-					start = cell(content);
-					if (!start) return [];
-				}
-			}
+			const end = row === last && to ? to : cell(width, "boundary");
+			if (!end) return [];
+			const source = (col: number) => {
+				const point = cell(col, "source");
+				if (!point || point.col < end.col) return point;
+				if (point.col === end.col && !end.boundary) return end;
+				return cell(col, "exact");
+			};
+			const initial = row === first && from;
+			let start = initial || source(0);
+			if (!start) return [];
+			let gapBefore = !initial && start.col ? { width: start.col, newLine: true } : undefined;
 			while (start.pageMarker) {
 				const edge = selectionColumnBreak(start.pageMarker, "after");
 				if (!edge || edge.col > end.col || (edge.col === end.col && end.boundary)) break;
 				const col = visibleWidth(sliceByColumn(line, 0, edge.col, true).trimEnd());
-				const after = edge.col + edge.width;
-				const content = width - visibleWidth(sliceByColumn(line, after, width - after, true).trimStart());
-				const next = content > end.col || (content === end.col && end.boundary) ? edge.col : content;
-				if (next <= start.col) break;
-				const boundary = cell(col, true);
+				const boundary = cell(col, "boundary");
 				if (!boundary) return [];
 				if (
 					edge.width &&
@@ -1641,10 +1640,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 					spans.push({ start, end: boundary, gapBefore, trailingDividers: true });
 					continue rows;
 				}
+				const next = source(edge.col);
+				if (!next) return [];
+				if (next.col <= start.col) break;
 				spans.push({ start, end: boundary, gapBefore });
-				gapBefore = { width: next - col, separator: edge.width && next > edge.col ? edge.col - col : undefined };
-				start = next === end.col && !end.boundary ? end : cell(next);
-				if (!start) return [];
+				gapBefore = { width: next.col - col, newLine: false };
+				start = next;
 			}
 			spans.push({ start, end, gapBefore });
 		}
@@ -1720,20 +1721,19 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		start = Math.max(minColumn, start);
 		if (rowOffset === 0 && gapBefore && start - gapBefore.width >= clipStart) {
-			const { width, separator } = gapBefore;
-			const from = start - width;
-			const gap = stripTerminalSequences(sliceByColumn(line, from, width, true));
-			if (visibleWidth(gap) === width) {
+			const from = start - gapBefore.width;
+			const gap = stripTerminalSequences(sliceByColumn(line, from, gapBefore.width, true));
+			if (visibleWidth(gap) === gapBefore.width) {
 				if (!gap.trim()) start = from;
-				else if (separator !== undefined && first.pageMarker) {
-					const edge = selectionColumnBreak(first.pageMarker, "before");
-					if (
-						edge?.width &&
-						origin + edge.col === from + separator &&
-						!gap.slice(0, separator).trim() &&
-						!gap.slice(separator + 1).trim()
-					)
-						start = from;
+				else if (first.pageMarker) {
+					const { place } = first.pageMarker.anchor;
+					if (place.kind !== "text" && place.kind !== "blank") {
+						const metadata = first.pageMarker.leaf.deref()?.[SELECTION_ROWS]?.get(place.resolved.row);
+						const left = Math.min(from, origin + (place.resolved.column?.x ?? 0));
+						const prefix = stripTerminalSequences(sliceByColumn(line, left, start - left, true));
+						const offset = origin + (place.resolved.origin ?? 0) - left;
+						if (selectionSourceStart(prefix, from - left, metadata, offset) === undefined) start = from;
+					}
 				}
 			}
 		}
@@ -2014,7 +2014,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const points = this.selectionPoints();
 		const pointer = this.selectionDragPointer;
 		const isScrolled =
-			pointer?.autoScrolled ||
+			this.selectionAutoScrollPending ||
 			(pointer?.scrollTop !== undefined && pointer.scrollTop !== this.selectionAnchor?.scrollView?.scrollTop);
 		const layout = (cache: LayoutFrame["renderCache"] | undefined) => {
 			const previous = this.currentLayout;
@@ -2059,9 +2059,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				else this.clearTextSelection();
 			}
 		}
-		if (pointer?.scrollTop !== undefined && this.selectionAnchor?.scrollView) {
-			pointer.scrollTop = this.selectionAnchor.scrollView.scrollTop;
-			pointer.autoScrolled = false;
+		this.selectionAutoScrollPending = false;
+		if (pointer && this.selectionAnchor?.scrollView) {
+			if (pointer.scrollTop !== undefined) pointer.scrollTop = this.selectionAnchor.scrollView.scrollTop;
 			if (isScrolled) {
 				const point = this.getSelectionPoint(pointer, this.selectionAnchor.scrollView);
 				if (point) this.updateSelectionFocus(point);
