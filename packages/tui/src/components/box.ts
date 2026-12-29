@@ -2,6 +2,7 @@ import {
 	type ChildLines,
 	type Component,
 	dispatchMouseToChildLines,
+	recordHostOutput,
 	renderChildLines,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
@@ -141,7 +142,7 @@ export class Box implements Component {
 		flattenLines(result);
 		this.cache = { childLines, width, lines: result };
 
-		return result;
+		return recordHostOutput(this, result);
 	}
 
 	private applyBg(line: string, width: number): string {

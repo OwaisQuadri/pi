@@ -8,6 +8,7 @@ import {
 	dispatchMouseEvent,
 	dispatchMouseToChildLines,
 	getRenderedChildLines,
+	getRenderedHost,
 	isPlainContainer,
 	PRESERVES_CHILD_LAYOUT,
 	renderChildLines,
@@ -34,11 +35,22 @@ export function isPageTarget(component: Component): boolean {
 	return pageTargets.has(component);
 }
 
-export function containsTarget(root: Component, target: Component, height = Number.POSITIVE_INFINITY): boolean {
+export function containsInputTarget(root: Component, target: Component, height?: number): boolean {
+	return containsTarget(root, target, height, "input");
+}
+
+export function containsTarget(
+	root: Component,
+	target: Component,
+	height = Number.POSITIVE_INFINITY,
+	scope: "structure" | "input" = "structure",
+): boolean {
 	if (root === target) return true;
 	if (root instanceof ScrollPage) return root.containsTarget(target);
 	if (root instanceof PagedDocument) return root.containsTarget(target, height);
-	if (root instanceof MouseRegion) return containsTarget(root.child, target, height);
+	if (root instanceof MouseRegion) return containsTarget(root.child, target, height, scope);
+	const host = scope === "input" && getRenderedHost(root);
+	if (host) return containsInputTarget(host, target, height);
 	let regions = root instanceof Stack ? root.childRegions : root[VERTICAL_REGIONS]?.(height);
 	const container =
 		root instanceof Stack ||
@@ -51,12 +63,12 @@ export function containsTarget(root: Component, target: Component, height = Numb
 	if (regions) {
 		return regions.some(({ component, height: childHeight, y }) => {
 			const visibleHeight = Math.min(childHeight, height - y);
-			if (visibleHeight <= 0 || !containsTarget(component, target, visibleHeight)) return false;
+			if (visibleHeight <= 0 || !containsTarget(component, target, visibleHeight, scope)) return false;
 			return !container || ownsChild(container.children, component, target);
 		});
 	}
 	if (root instanceof Container || root instanceof Box) {
-		return root.children.some((child) => containsTarget(child, target));
+		return root.children.some((child) => containsTarget(child, target, undefined, scope));
 	}
 	return false;
 }
@@ -73,9 +85,11 @@ function ownsChild(children: readonly Component[], component: Component, target:
 function trackInputTargets(component: Component, targets?: WeakSet<Component>): void {
 	if ("handleInput" in component) pageTargets.add(component);
 	targets?.add(component);
-	if (component instanceof Container || component instanceof Box) {
+	const host = component instanceof MouseRegion ? component.child : getRenderedHost(component);
+	if (host) trackInputTargets(host, targets);
+	else if (component instanceof Container || component instanceof Box) {
 		for (const child of component.children) trackInputTargets(child, targets);
-	} else if (component instanceof MouseRegion) trackInputTargets(component.child, targets);
+	}
 }
 
 export class ScrollPage implements Component {
@@ -108,12 +122,12 @@ export class ScrollPage implements Component {
 			const delegate = privateDelegates.get(target);
 			if (mounted && delegate?.mount.deref() === mounted) {
 				const host = delegate.host.deref();
-				if (!host || !containsTarget(this.content, host)) return false;
+				if (!host || !containsInputTarget(this.content, host)) return false;
 				const childHost = delegate.childHost?.deref();
-				return !delegate.childHost || (!!childHost && containsTarget(childHost, target));
+				return !delegate.childHost || (!!childHost && containsInputTarget(childHost, target));
 			}
 		}
-		return containsTarget(this.content, target);
+		return containsInputTarget(this.content, target);
 	}
 
 	private trackMouseComponent(component: Component, forwardingHosts?: readonly Component[]): void {
@@ -122,7 +136,7 @@ export class ScrollPage implements Component {
 		this.delegatedChildren?.delete(component);
 		if (!this.content) return;
 		const mounted = mountedTargets.get(this);
-		if (mounted?.has(component) || containsTarget(this.content, component)) return;
+		if (mounted?.has(component) || containsInputTarget(this.content, component)) return;
 		if (this.content.children.includes(component)) {
 			this.delegatedChildren ??= new WeakSet();
 			this.delegatedChildren.add(component);
@@ -219,32 +233,39 @@ export function selectionSourceColumns(start: PageMarker, end: PageMarker, rowOf
 	if (first.kind === "text" || first.kind === "blank" || last.kind === "text" || last.kind === "blank") {
 		return undefined;
 	}
-	const column = first.resolved.column;
-	if (!column && !first.tableCell) return undefined;
+	const { column, origin = 0 } = first.resolved;
+	const rows = start.leaf.deref()?.[SELECTION_ROWS];
+	if (!column && !first.tableCell && !rows) return undefined;
 	const from = start.anchor.path;
 	const to = end.anchor.path;
 	let shared = 0;
 	while (shared < from.length && from[shared] === to[shared]) shared++;
-	if (
-		shared === from.length &&
-		shared === to.length &&
-		first.kind === "cell" &&
-		last.kind === "cell" &&
-		first.tableCell &&
-		first.tableCell.row === last.tableCell?.row &&
-		first.tableCell.column === last.tableCell.column
-	) {
-		const row = start.leaf.deref()?.[SELECTION_ROWS]?.get(first.resolved.row + rowOffset);
-		const index = first.tableCell.column - (row?.tableSeparatorsBefore ?? 0);
-		const span = row && tableCellColumns(row, index, first.resolved.origin ?? 0);
+	const bounds =
+		column && shared >= from.length - column.descendants
+			? { start: column.x, end: column.x + column.width }
+			: undefined;
+	if (shared !== from.length || shared !== to.length || last.kind !== "cell") return bounds;
+	const row = rows?.get(first.resolved.row + rowOffset);
+	const cell = first.tableCell;
+	if (cell && cell.row === last.tableCell?.row && cell.column === last.tableCell.column) {
+		const index = cell.column - (row?.tableSeparatorsBefore ?? 0);
+		const span = row && tableCellColumns(row, index, origin);
 		if (!span) return { start: 0, end: 0 };
-		if (column) span.end = Math.min(span.end, column.x + column.width);
+		if (!rowOffset && first.kind === "prefix") span.start = start.col ?? span.start;
+		if (bounds) span.end = Math.min(span.end, bounds.end);
 		return span;
 	}
-	if (column && shared >= from.length - column.descendants) {
-		return { start: column.x, end: column.x + column.width };
+	if (
+		row?.quoteContentStart &&
+		rows?.get(first.resolved.row)?.quoteContentStart &&
+		rows.get(last.resolved.row)?.quoteContentStart
+	) {
+		return {
+			start: rowOffset ? origin + row.quoteContentStart : (bounds?.start ?? 0),
+			end: bounds?.end ?? Number.POSITIVE_INFINITY,
+		};
 	}
-	return undefined;
+	return bounds;
 }
 
 function keyedSlot(source: ScrollPage, key: string, index: number): number {
@@ -292,7 +313,7 @@ export class PagedDocument extends Container {
 		const inGroup = (output: ChildLines, top: number) =>
 			output.regions(top).some(({ component, y, height: childHeight }) => {
 				const visibleHeight = Math.min(childHeight, height - y);
-				if (visibleHeight <= 0 || !containsTarget(component, target, visibleHeight)) return false;
+				if (visibleHeight <= 0 || !containsInputTarget(component, target, visibleHeight)) return false;
 				return this.header.includes(component) || ownsChild(this.body.children, component, target);
 			});
 		if (this.fullOutput) return inGroup(this.fullOutput, 0);
@@ -339,8 +360,7 @@ export class PagedDocument extends Container {
 		if (!output) return undefined;
 		const local = { ...event, y: row, height: output.height };
 		if (!(source instanceof ScrollPage)) return this.dispatchOrdinaryMouse(output, local);
-		if (!this.painted?.has(source) || !mount || mount !== mountedTargets.get(source)) return undefined;
-		if (!this.body.children.includes(source)) return undefined;
+		if (!this.isPaintedMount(source, mount)) return undefined;
 		const result = dispatchMouseToChildLines(output, local);
 		if (result && (result.focus || result.capture || event.type === "press")) source.trackMouseTarget(result);
 		return result;
@@ -452,12 +472,17 @@ export class PagedDocument extends Container {
 		return top;
 	}
 
+	private isPaintedMount(source: ScrollPage, mount: Page["mount"]): boolean {
+		if (!this.painted?.has(source) || !mount || mount !== mountedTargets.get(source)) return false;
+		return this.body.children.includes(source);
+	}
+
 	anchorRow(row: number, cell?: ChildLinesCell): PageMarker | undefined {
 		if (!this.pages.length) return this.fullOutput && this.markerAt(0, row, this.fullOutput, cell);
 		const { index, row: localRow } = this.position(row);
 		if (cell) {
-			const { source, output } = this.pages[index];
-			if (source instanceof ScrollPage && !this.painted?.has(source)) return undefined;
+			const { source, output, mount } = this.pages[index];
+			if (source instanceof ScrollPage && !this.isPaintedMount(source, mount)) return undefined;
 			return output && this.markerAt(index, localRow, output, cell);
 		}
 		return this.withOutput(index, (output) => this.markerAt(index, localRow, output));
@@ -488,6 +513,7 @@ export class PagedDocument extends Container {
 			}
 		} else {
 			const child = output.children[anchor.path[0]];
+			if (cell && !this.header.includes(child) && !this.body.children.includes(child)) return undefined;
 			let occurrence = 0;
 			for (const position of this.ordinaryPositions({ component: child }, { index, children: output.children })) {
 				if (position.index === index && position.child === anchor.path[0]) break;

@@ -132,7 +132,7 @@ export function forwardMouseResult(
 	if (kind === "getter") {
 		focusFallback = {
 			host: new WeakRef(component),
-			childHost: childHost && new WeakRef(childHost),
+			childHost: childHost && !renderedHosts.has(component) ? new WeakRef(childHost) : undefined,
 			target: new WeakRef(target),
 			next: result.focusFallback,
 		};
@@ -190,6 +190,7 @@ export const LITERAL_TEXT = Symbol("literalText");
 
 export interface SelectionRow {
 	readonly prefixes: readonly number[];
+	readonly quoteContentStart?: number;
 	readonly generatedSeparatorColumns?: readonly number[];
 	readonly paddingBeforeSeparator?: readonly number[];
 	readonly tableSeparatorsBefore?: number;
@@ -895,9 +896,9 @@ function selectionPosition(
 		const metadata = rows?.get(row);
 		if (cell && !hit) {
 			hit = textCell(line, { kind: "column", col: cell.boundary ? cell.col - 1 : cell.col });
-			if (!cell.boundary && cell.col === hit.col + 1 && metadata?.prefixes.includes(hit.textBefore)) {
+			if (!cell.boundary && cell.col === hit.col + 1 && barIndices.includes(hit.textBefore)) {
 				const next = textCell(line, { kind: "text", textBefore: hit.textBefore + hit.length });
-				if (next.col > hit.col) hit = next;
+				if (next.col > hit.col && !barIndices.includes(next.textBefore)) hit = next;
 			}
 		}
 		const selected = cell && hit;
@@ -1222,6 +1223,26 @@ export function renderChildLines(
 	return new ChildLines(width, children.slice(), entries);
 }
 
+const outputHosts = new WeakMap<readonly string[], WeakRef<Component>>();
+const renderedHosts = new WeakMap<Component, WeakRef<Component>>();
+
+export function recordHostOutput(host: Component, lines: readonly string[]): readonly string[] {
+	if (!outputHosts.has(lines)) outputHosts.set(lines, new WeakRef(host));
+	return lines;
+}
+
+export function renderComponent(component: Component, width: number): readonly string[] {
+	const lines = component.render(width);
+	const host = outputHosts.get(lines);
+	if (host && host.deref() !== component) renderedHosts.set(component, host);
+	else renderedHosts.delete(component);
+	return lines;
+}
+
+export function getRenderedHost(component: Component): Component | undefined {
+	return renderedHosts.get(component)?.deref();
+}
+
 /** Render one child into an entry, returning `previous` when its output is the same object as then. */
 function renderEntry(child: Component, width: number, previous: ChildEntry | undefined): ChildEntry {
 	if (isPlainContainer(child)) {
@@ -1230,7 +1251,7 @@ function renderEntry(child: Component, width: number, previous: ChildEntry | und
 			? previous
 			: { kind: "nested", childLines };
 	}
-	const lines = child.render(width);
+	const lines = renderComponent(child, width);
 	if (previous?.lines === lines) return previous;
 	const entry = renderedEntry(child, width, lines, previous);
 	if (entry.kind !== "nested") return entry;
@@ -1385,7 +1406,7 @@ export class Container implements Component {
 	}
 
 	render(width: number): readonly string[] {
-		return this[RENDER_CHILD_LINES](width).joinLines();
+		return recordHostOutput(this, this[RENDER_CHILD_LINES](width).joinLines());
 	}
 
 	/**
@@ -2192,6 +2213,11 @@ export abstract class TuiBase extends Container implements TUI {
 
 		let resolved: ResolvedKeyboardInput | undefined;
 		const viewport = this.handleViewportInput?.(data, () => {
+			if (this.keyboardFocus.fallback) {
+				const release = isKeyRelease(data);
+				const accepts = (owner: Component) => owner.capturesViewportInput && (!release || owner.wantsKeyRelease);
+				if (!this.hasKeyboardCandidate(accepts)) return !release;
+			}
 			resolved = this.resolveKeyboardOwner();
 			return !resolved || resolved.focus === this.keyboardFocus;
 		});
@@ -2247,10 +2273,13 @@ export abstract class TuiBase extends Container implements TUI {
 			}
 		}
 
+		const release = isKeyRelease(data);
+		if (release && this.keyboardFocus.fallback && !this.hasKeyboardCandidate((owner) => owner.wantsKeyRelease))
+			return;
 		resolved = this.resolveKeyboardOwner(resolved);
 		if (resolved && resolved.focus !== this.keyboardFocus) return;
 		const focused = this.keyboardFocus.component;
-		if (!focused || (isKeyRelease(data) && !focused.wantsKeyRelease)) return;
+		if (!focused || (release && !focused.wantsKeyRelease)) return;
 		const input = resolved ? resolved.input : focused.handleInput;
 		if (input) {
 			input.call(focused, data);
@@ -2258,6 +2287,17 @@ export abstract class TuiBase extends Container implements TUI {
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.
 			this.requestImmediateRender();
 		}
+	}
+
+	private hasKeyboardCandidate(accepts: (owner: Component) => boolean | undefined): boolean {
+		const { component, fallback } = this.keyboardFocus;
+		if (component && accepts(component)) return true;
+		for (let link = fallback; link; link = link.next) {
+			const target = link.target.deref();
+			if (!target || !this.isKeyboardChild(link, target)) break;
+			if (accepts(target)) return true;
+		}
+		return false;
 	}
 
 	private resolveKeyboardOwner(resolved?: ResolvedKeyboardInput): ResolvedKeyboardInput | undefined {
