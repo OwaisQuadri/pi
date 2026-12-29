@@ -1,4 +1,4 @@
-import { renderComponent, VERTICAL_REGIONS } from "../tui.ts";
+import { recordHostOutput, renderComponent, VERTICAL_REGIONS } from "../tui.ts";
 import { allocateStackSizes, Stack, type StackChild, type StackOptions, visibleStackEntries } from "./stack.ts";
 
 export class VStack extends Stack {
@@ -54,7 +54,7 @@ export class VStack extends Stack {
 			for (let padding = childLines.length; padding < sizes[index]; padding++) lines.push("");
 			index++;
 		}
-		return lines;
+		return recordHostOutput(this, lines);
 	}
 }
 

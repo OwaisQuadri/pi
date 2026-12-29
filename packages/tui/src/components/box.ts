@@ -116,7 +116,7 @@ export class Box implements Component {
 		// a long transcript; theme changes invalidate() instead.
 		const cache = this.cache;
 		if (cache?.childLines === childLines && cache.width === width) {
-			return cache.lines;
+			return recordHostOutput(this, cache.lines);
 		}
 
 		// Apply background and padding

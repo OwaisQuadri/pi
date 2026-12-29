@@ -1225,18 +1225,30 @@ export function renderChildLines(
 
 const outputHosts = new WeakMap<readonly string[], WeakRef<Component>>();
 const renderedHosts = new WeakMap<Component, WeakRef<Component>>();
+let currentRenderHost: WeakRef<Component> | undefined;
 
-export function recordHostOutput(host: Component, lines: readonly string[]): readonly string[] {
-	if (!outputHosts.has(lines)) outputHosts.set(lines, new WeakRef(host));
+export function recordHostOutput<Lines extends readonly string[]>(host: Component, lines: Lines): Lines {
+	let owner = outputHosts.get(lines);
+	if (!owner) {
+		owner = new WeakRef(host);
+		outputHosts.set(lines, owner);
+	}
+	currentRenderHost = owner;
 	return lines;
 }
 
 export function renderComponent(component: Component, width: number): readonly string[] {
-	const lines = component.render(width);
-	const host = outputHosts.get(lines);
-	if (host && host.deref() !== component) renderedHosts.set(component, host);
-	else renderedHosts.delete(component);
-	return lines;
+	const outerHost = currentRenderHost;
+	currentRenderHost = undefined;
+	try {
+		const lines = component.render(width);
+		const host = currentRenderHost ?? outputHosts.get(lines);
+		if (host && host.deref() !== component) renderedHosts.set(component, host);
+		else renderedHosts.delete(component);
+		return lines;
+	} finally {
+		currentRenderHost = outerHost;
+	}
 }
 
 export function getRenderedHost(component: Component): Component | undefined {
@@ -2332,8 +2344,8 @@ export abstract class TuiBase extends Container implements TUI {
 		const host = fallback.host.deref();
 		if (!host || !this.isComponentMounted(host)) return false;
 		const childHost = fallback.childHost ? fallback.childHost.deref() : host;
-		if (!childHost || !this.containsComponent(childHost, child)) return false;
-		return fallback.childHost ? !this.isDetachedFocusTarget(child) : this.isComponentMounted(child);
+		if (!childHost || (childHost !== host && !this.containsComponent(host, childHost))) return false;
+		return this.containsComponent(childHost, child) && this.isComponentMounted(child);
 	}
 
 	private consumeTerminalColorResponse(data: string): boolean {
