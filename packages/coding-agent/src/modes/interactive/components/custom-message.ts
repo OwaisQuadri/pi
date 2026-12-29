@@ -55,13 +55,14 @@ export class CustomMessageComponent extends Container {
 		timestamp?: string,
 		imageOptions: { showImages: boolean; imageWidthCells: number } = SETTINGS_DEFAULTS.terminal,
 		isExpanded = false,
+		warningIdentity: object = message,
 	) {
 		super();
 		this._expanded = isExpanded;
 		let content = message.content;
 		if (typeof content !== "string") {
-			if (customRenderer) content = this.row.contentForRenderer(content);
-			else this.row.restoreWarnings(content);
+			if (customRenderer) content = this.row.contentForRenderer(content, warningIdentity);
+			else this.row.restoreWarnings(content, warningIdentity);
 		}
 		this.message = content === message.content ? message : { ...message, content };
 		this.customRenderer = customRenderer;

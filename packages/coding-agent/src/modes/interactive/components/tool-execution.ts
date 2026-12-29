@@ -5,10 +5,12 @@ import {
 	getCapabilities,
 	Image,
 	MouseRegion,
+	PRESERVES_CHILD_LAYOUT,
 	Spacer,
 	Text,
 	type TUI,
 	type TuiMouseEvent,
+	VERTICAL_REGIONS,
 } from "@earendil-works/pi-tui";
 import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../core/extensions/types.ts";
 
@@ -44,6 +46,7 @@ export class ToolExecutionComponent extends Container {
 	private contentTextRegion: MouseRegion;
 	private selfRenderContainer: Container;
 	private selfRenderHeight = 0;
+	private selfRegions?: { component: Component; y: number; height: number }[];
 	// Self-rendered output for the content lines it was built from, so an unchanged tool returns the same array.
 	private selfLines?: { source: readonly string[]; lines: readonly string[] };
 	private callRendererComponent?: Component;
@@ -175,7 +178,8 @@ export class ToolExecutionComponent extends Container {
 		return new Text(text, 0, 0);
 	}
 
-	private createResultRegion(component: Component): MouseRegion {
+	private createResultRegion(component: Component, previous?: Component): MouseRegion {
+		if (previous instanceof MouseRegion && previous.child === component) return previous;
 		return new MouseRegion(component, (event) => {
 			if (!this.result || event.type !== "click" || event.button !== "left") return undefined;
 			this.setExpanded(!this.expanded);
@@ -215,7 +219,7 @@ export class ToolExecutionComponent extends Container {
 		},
 		isPartial = false,
 	): void {
-		const content = this.row.contentForRenderer(result.content);
+		const content = this.row.contentForRenderer(result.content, result);
 		this.result = content === result.content ? result : { ...result, content };
 		this.isPartial = isPartial;
 		this.updateDisplay();
@@ -268,6 +272,14 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
+	get [PRESERVES_CHILD_LAYOUT](): boolean {
+		return this.renderShell !== "self";
+	}
+
+	[VERTICAL_REGIONS]() {
+		return this.selfRegions;
+	}
+
 	override render(width: number): readonly string[] {
 		if (this.argsPending || this.isImageFallbackPending) this.updateDisplay();
 		let lines = this.renderOutput(width);
@@ -281,6 +293,7 @@ export class ToolExecutionComponent extends Container {
 
 	private renderOutput(width: number): readonly string[] {
 		if (this.hideComponent) {
+			this.selfRegions = undefined;
 			this.selfLines = undefined;
 			return [];
 		}
@@ -289,25 +302,26 @@ export class ToolExecutionComponent extends Container {
 			const contentLines = this.selfRenderContainer.render(width);
 			this.selfRenderHeight = contentLines.length;
 			if (contentLines.length === 0 && this.imageComponents.length === 0) {
+				this.selfRegions = [];
 				this.selfLines = undefined;
 				return [];
 			}
 			if (this.imageComponents.length === 0 && this.selfLines?.source === contentLines) return this.selfLines.lines;
 
 			const lines: string[] = [];
+			this.selfRegions = [];
 			if (contentLines.length > 0) {
 				lines.push("");
+				this.selfRegions.push({ component: this.selfRenderContainer, y: 1, height: this.selfRenderHeight });
 				// Append in a loop: spreading hundreds of thousands of wrapped lines exceeds V8's argument limit.
 				for (const line of contentLines) lines.push(line);
 			}
 			for (let i = 0; i < this.imageComponents.length; i++) {
-				const spacer = this.imageSpacers[i];
-				if (spacer) {
-					lines.push(...spacer.render(width));
-				}
-				const imageComponent = this.imageComponents[i];
-				if (imageComponent) {
-					lines.push(...imageComponent.render(width));
+				for (const component of [this.imageSpacers[i], this.imageComponents[i]]) {
+					if (!component) continue;
+					const output = component.render(width);
+					this.selfRegions.push({ component, y: lines.length, height: output.length });
+					lines.push(...output);
 				}
 			}
 			// Image lines depend on the image components, not on contentLines, so they are not kept.
@@ -348,6 +362,7 @@ export class ToolExecutionComponent extends Container {
 				renderContainer.setBgFn(bgFn);
 				renderContainer.setPaddingX(this.outputPad);
 			}
+			const [previousCall, previousResult] = renderContainer.children;
 			renderContainer.clear();
 
 			const isFallback = this.row.isFallback;
@@ -390,11 +405,11 @@ export class ToolExecutionComponent extends Container {
 				call = undefined;
 				result = undefined;
 			}
-			renderContainer.addChild(this.createResultRegion(call ?? this.createCallFallback()));
+			renderContainer.addChild(this.createResultRegion(call ?? this.createCallFallback(), previousCall));
 			hasContent = true;
 			if (content) {
 				const component = result ?? this.createResultFallback(content);
-				if (component) renderContainer.addChild(this.createResultRegion(component));
+				if (component) renderContainer.addChild(this.createResultRegion(component, previousResult));
 				if (this.row.warningCount && (this.row.isFallback || (result && !isInline))) {
 					const notice: Component = {
 						render: (width) => this.row.renderWarnings(width, theme, "toolOutput"),

@@ -109,7 +109,7 @@ import type {
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
-import { type CustomMessage, createCompactionSummaryMessage, createCustomMessage } from "../../core/messages.ts";
+import { createCompactionSummaryMessage, createCustomMessage } from "../../core/messages.ts";
 import {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
@@ -130,6 +130,7 @@ import {
 } from "../../core/session-cwd.ts";
 import {
 	type CustomEntry,
+	type CustomMessageEntry,
 	type SessionEntry,
 	SessionManager,
 	sessionEntryToContextMessages,
@@ -352,7 +353,6 @@ type CompactionCostNotice = {
 type LivePrompt = {
 	kind: "message";
 	message: Extract<AgentMessage, { role: "user" | "custom" }>;
-	initialCustomContent?: CustomMessage["content"];
 	components: Component[];
 };
 
@@ -362,7 +362,7 @@ type LiveRow =
 
 type HistoryItem = Pick<SessionEntry, "id" | "timestamp"> &
 	(
-		| { kind: "message"; item: AgentMessage }
+		| { kind: "message"; item: AgentMessage; customMessageEntry?: CustomMessageEntry }
 		| { kind: "custom"; item: CustomEntry }
 		| { kind: "cache_warm"; item: CacheWarmingUsage }
 		| { kind: "compaction_cost"; item: CompactionCostNotice }
@@ -421,6 +421,10 @@ class PendingHistoryTool {
 			component.markExecutionStarted();
 		}
 		if (this.result) component.updateResult(...this.result);
+	}
+
+	unmount(component: ToolExecutionComponent): void {
+		if (this.mounted?.deref() === component) this.mounted = undefined;
 	}
 
 	get component(): ToolExecutionComponent | undefined {
@@ -539,7 +543,9 @@ function keyHistoryChildren<T extends EntryOutput>(
 	}
 }
 
-function releaseRowControls(children: readonly Component[], retained?: ReadonlySet<Component>): void {
+type RetainedRows = WeakMap<Component, "mounted" | "transferring">;
+
+function releaseRowControls(children: readonly Component[], retained?: RetainedRows): void {
 	for (const child of children) {
 		if (retained?.has(child)) continue;
 		if (child instanceof HistoryPage && child.isMounted) child.retire(retained);
@@ -554,22 +560,24 @@ function releaseRemovedRows(
 	chat: Container,
 	pendingTools?: ReadonlyMap<string, ToolExecutionComponent | PendingHistoryTool>,
 ): void {
-	const retained = new Set(chat.children);
+	const retained: RetainedRows = new WeakMap();
 	if (pendingTools) {
 		for (const tool of pendingTools.values()) {
-			if (tool instanceof PendingHistoryTool && tool.active) retained.add(tool.active);
+			if (tool instanceof PendingHistoryTool && tool.active) retained.set(tool.active, "transferring");
 		}
 	}
 	for (const child of chat.children) {
+		retained.set(child, "mounted");
 		if (child instanceof HistoryPage && child.isMounted) {
-			for (const row of child.children) retained.add(row);
+			for (const row of child.children) retained.set(row, "mounted");
 		}
 	}
 	releaseRowControls(previous, retained);
 }
 
 class HistoryPage extends ScrollPage {
-	private isRetired = false;
+	private retained?: RetainedRows;
+	private mountedTools?: Map<PendingHistoryTool, ToolExecutionComponent>;
 	private readonly sourceKeys: string[];
 	private readonly itemKeys: string[] = [];
 	private readonly expansion = new Map<AgentMessage | ToolCall, boolean>();
@@ -602,15 +610,30 @@ class HistoryPage extends ScrollPage {
 		return this.expansion.get(item) ?? this.isExpanded;
 	}
 
-	retire(retained?: ReadonlySet<Component>): void {
-		this.isRetired = true;
-		releaseRowControls(this.children, retained);
+	mountTool(tool: PendingHistoryTool, component: ToolExecutionComponent): void {
+		this.mountedTools ??= new Map();
+		this.mountedTools.set(tool, component);
+		tool.mount(component);
+	}
+
+	private unmountTools(): void {
+		if (!this.mountedTools) return;
+		for (const [tool, component] of this.mountedTools) tool.unmount(component);
+		this.mountedTools = undefined;
+	}
+
+	retire(retained?: RetainedRows): void {
+		this.retained = retained;
+		if (retained && this.children.some((row) => retained.get(row) === "transferring")) this.unmountTools();
+		else this.unmount();
 	}
 
 	override unmount(): void {
 		const children = this.children;
 		super.unmount();
-		if (!this.isRetired) releaseRowControls(children);
+		this.unmountTools();
+		releaseRowControls(children, this.retained);
+		this.retained = undefined;
 		for (const [message, overrides] of this.thinking) {
 			if (!overrides.size) this.thinking.delete(message);
 		}
@@ -4056,6 +4079,7 @@ export class InteractiveMode {
 							event.entry.details,
 							event.entry.timestamp,
 						),
+						{ customMessageEntry: event.entry },
 					);
 					this.keyDirectChildren(event.entry.id, "custom", start);
 					this.ui.requestRender();
@@ -4091,8 +4115,6 @@ export class InteractiveMode {
 					const row: LivePrompt = {
 						kind: "message",
 						message: event.message,
-						initialCustomContent:
-							event.message.role === "custom" && event.message.display ? event.message.content : undefined,
 						components: this.chatContainer.children.slice(start),
 					};
 					if (!this.keyRecordedRow(row)) this.liveRows.add(row);
@@ -4157,9 +4179,6 @@ export class InteractiveMode {
 						queueMicrotask(() => {
 							if (this.liveRows.has(row) && this.keyRecordedRow(row)) this.liveRows.delete(row);
 						});
-						if (row.initialCustomContent && event.message.role === "custom") {
-							RendererRow.shareWarnings(row.initialCustomContent, event.message.content);
-						}
 						if (isMessageReplacement(event)) this.replaceLivePrompt(row);
 						this.ui.requestRender();
 						break;
@@ -4168,7 +4187,7 @@ export class InteractiveMode {
 				}
 				if (event.message.role === "toolResult" && this.unpersistedToolResults) {
 					const live = this.unpersistedToolResults.get(event.message.toolCallId);
-					if (live) RendererRow.shareWarnings(live.content, event.message.content);
+					if (live) RendererRow.shareWarnings(live, event.message);
 					this.unpersistedToolResults.delete(event.message.toolCallId);
 				}
 				if (this.streamingComponent && event.message.role === "assistant") {
@@ -4547,7 +4566,14 @@ export class InteractiveMode {
 		const id = row.kind === "bash" ? row.receipt.entryId : this.session.getRecordedEntryId(row.message);
 		if (id === undefined) return false;
 		if (row.kind === "bash") this.keyDirectChildren(id, "bashExecution", 0, [row.component]);
-		else this.keyDirectChildren(id, row.message.role, 0, row.components);
+		else {
+			const { message } = row;
+			if (message.role === "custom" && message.display && typeof message.content !== "string") {
+				const entry = this.sessionManager.getEntry(id);
+				if (entry?.type === "custom_message") RendererRow.shareWarnings(message, entry);
+			}
+			this.keyDirectChildren(id, message.role, 0, row.components);
+		}
 		return true;
 	}
 
@@ -4622,6 +4648,7 @@ export class InteractiveMode {
 		message: AgentMessage,
 		options?: {
 			hasPrevious?: boolean;
+			customMessageEntry?: CustomMessageEntry;
 			messageId?: string;
 			timestamp?: string;
 			history?: HistoryPage;
@@ -4667,6 +4694,7 @@ export class InteractiveMode {
 							imageWidthCells: this.settingsManager.getImageWidthCells(),
 						},
 						this.toolOutputExpanded,
+						options?.customMessageEntry,
 					);
 					chat.addChild(component);
 				}
@@ -4807,7 +4835,8 @@ export class InteractiveMode {
 			directThinking?: ThinkingOverrides,
 		) => {
 			const renderedPendingTools = new Map<string, ToolExecutionComponent>();
-			for (const [index, { kind, item, id, timestamp }] of page.entries()) {
+			for (const [index, source] of page.entries()) {
+				const { kind, item, id, timestamp } = source;
 				const start = chat.children.length;
 				if (kind !== "message") {
 					if (kind === "compaction_cost") {
@@ -4853,7 +4882,7 @@ export class InteractiveMode {
 							if (active) active.setDisplayOptions(display, expanded);
 							else {
 								component.setExpanded(expanded);
-								unresolved?.mount(component);
+								if (unresolved) history?.mountTool(unresolved, component);
 							}
 							chat.addChild(component);
 
@@ -4886,7 +4915,12 @@ export class InteractiveMode {
 					}
 				} else {
 					// All other messages use standard rendering
-					this.addMessageToChat(message, { hasPrevious, history, messageId: id, timestamp }, chat);
+					const { customMessageEntry } = source;
+					this.addMessageToChat(
+						message,
+						{ hasPrevious, history, messageId: id, timestamp, customMessageEntry },
+						chat,
+					);
 				}
 				if (history) history.keyChildren(index, chat.children);
 				else if (this.transcriptScrollView) this.keyDirectChildren(id, message.role, start);
@@ -4993,8 +5027,9 @@ export class InteractiveMode {
 			if (entry.type === "usage" && entry.kind === "cache_warm") {
 				return [{ id, timestamp, kind: "cache_warm", item: cacheWarmingUsage(entry) }];
 			}
+			const customMessageEntry = entry.type === "custom_message" ? entry : undefined;
 			const messages = sessionEntryToContextMessages(entry).map(
-				(item): HistoryItem => ({ id, timestamp, kind: "message", item }),
+				(item): HistoryItem => ({ id, timestamp, kind: "message", item, customMessageEntry }),
 			);
 			if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage && messages.length > 0) {
 				const item: CompactionCostNotice = { type: "compaction_cost", kind: entry.type, usage: entry.usage };

@@ -92,6 +92,7 @@ export type ToolContent = {
 };
 
 type ImageKey = ToolContent | (() => string);
+type ImageResult = { content: string | ToolContent[] };
 
 function deferredImageKey(block: ToolContent): ImageKey | undefined {
 	if (block.type !== "image") return undefined;
@@ -102,7 +103,7 @@ function deferredImageKey(block: ToolContent): ImageKey | undefined {
 }
 
 export class RendererRow {
-	private static readonly failedImagesByContent = new WeakMap<ToolContent[], WeakSet<ImageKey>>();
+	private static readonly failedImagesByResult = new WeakMap<object, WeakSet<ImageKey>>();
 	private readers?: WeakMap<ImageKey, ImageReader>;
 	private isReaderExposed = false;
 	private fallback?: "current" | "earlier";
@@ -127,35 +128,35 @@ export class RendererRow {
 		return new Text(theme.fg(color, warnings), 0, 0).render(width);
 	}
 
-	private static failedImages(content: ToolContent[]): WeakSet<ImageKey> {
-		let failed = RendererRow.failedImagesByContent.get(content);
+	private static failedImages(identity: object): WeakSet<ImageKey> {
+		let failed = RendererRow.failedImagesByResult.get(identity);
 		if (!failed) {
 			failed = new WeakSet();
-			RendererRow.failedImagesByContent.set(content, failed);
+			RendererRow.failedImagesByResult.set(identity, failed);
 		}
 		return failed;
 	}
 
-	static shareWarnings(live: string | ToolContent[], recorded: string | ToolContent[]): void {
-		if (live === recorded || typeof live === "string" || typeof recorded === "string") return;
+	static shareWarnings(live: ImageResult, recorded: ImageResult): void {
+		if (live === recorded || typeof live.content === "string" || typeof recorded.content === "string") return;
 		let keys: Set<ImageKey> | undefined;
-		for (const block of live) {
+		for (const block of live.content) {
 			const key = deferredImageKey(block);
 			if (!key) continue;
 			keys ??= new Set();
 			keys.add(key);
 		}
 		if (!keys) return;
-		for (const block of recorded) {
+		for (const block of recorded.content) {
 			const key = deferredImageKey(block);
 			if (!key || !keys.has(key)) continue;
-			RendererRow.failedImagesByContent.set(recorded, RendererRow.failedImages(live));
+			RendererRow.failedImagesByResult.set(recorded, RendererRow.failedImages(live));
 			return;
 		}
 	}
 
-	restoreWarnings(content: ToolContent[]): void {
-		const failed = RendererRow.failedImagesByContent.get(content);
+	restoreWarnings(content: ToolContent[], identity: object): void {
+		const failed = RendererRow.failedImagesByResult.get(identity);
 		if (!failed) return;
 		const warnings = new Set<ImageKey>();
 		for (const block of content) {
@@ -165,7 +166,7 @@ export class RendererRow {
 		this.failureCount = warnings.size;
 	}
 
-	contentForRenderer<T extends ToolContent>(content: T[]): T[] {
+	contentForRenderer<T extends ToolContent>(content: T[], identity: object): T[] {
 		this.failureCount = 0;
 		this.readers = undefined;
 		this.fallback = undefined;
@@ -177,7 +178,7 @@ export class RendererRow {
 			if (display === content) display = content.slice();
 			this.isReaderExposed = true;
 			this.readers ??= new WeakMap();
-			const reader = this.readers.get(key) ?? this.createReader(block, key, content);
+			const reader = this.readers.get(key) ?? this.createReader(block, key, identity);
 			this.readers.set(key, reader);
 			const descriptors = Object.getOwnPropertyDescriptors(block);
 			display[index] = Object.create(Object.getPrototypeOf(block), {
@@ -198,8 +199,8 @@ export class RendererRow {
 		return display;
 	}
 
-	private createReader(block: ToolContent, key: ImageKey, content: ToolContent[]): ImageReader {
-		const failed = RendererRow.failedImages(content);
+	private createReader(block: ToolContent, key: ImageKey, identity: object): ImageReader {
+		const failed = RendererRow.failedImages(identity);
 		const wasUnavailable = failed.has(key);
 		if (wasUnavailable) this.failureCount++;
 		let outcome: ImageRead | undefined;
@@ -231,7 +232,7 @@ export class RendererRow {
 		if (existing) {
 			this.isLayoutPending = true;
 			if (existing.renderer === component) {
-				existing.reconcileTargets(containsStructuralTarget);
+				existing.reconcileTargets(containsCurrentTarget);
 				return existing;
 			}
 			existing.revoke();
@@ -278,6 +279,14 @@ export class RendererRow {
 	}
 }
 
+function containsInputTarget(root: Component, target: Component): boolean {
+	return containsRenderedTarget(root, target, undefined, "input");
+}
+
+function containsCurrentTarget(root: Component, target: Component): boolean {
+	return containsStructuralTarget(root, target) || containsInputTarget(root, target);
+}
+
 function containsStructuralTarget(root: Component, target: Component): boolean {
 	if (root === target) return true;
 	if (root instanceof MouseRegion) return containsStructuralTarget(root.child, target);
@@ -304,7 +313,8 @@ class ImageRendererPage extends ScrollPage {
 	private readonly row: RendererRow;
 	private readonly targets = new WeakMap<Component, GuardedTarget>();
 	private readonly components = new WeakMap<GuardedTarget, Component>();
-	private readonly structuralTargets = new WeakSet<Component>();
+	private readonly knownTargets = new WeakSet<Component>();
+	private readonly rootRenderRegion: MouseRegion;
 	private delegatedHosts?: WeakMap<Component, WeakRef<Component>>;
 	private pressed?: GuardedTarget;
 	private focus?: GuardedFocus;
@@ -313,6 +323,7 @@ class ImageRendererPage extends ScrollPage {
 		super(1, () => new Container());
 		this.row = row;
 		this.renderer = renderer;
+		this.rootRenderRegion = new MouseRegion(renderer, () => undefined);
 		this.mount().addChild(this.guardTarget(renderer));
 	}
 
@@ -330,7 +341,7 @@ class ImageRendererPage extends ScrollPage {
 	override render(width: number): readonly string[] {
 		if (!this.isMounted) return [];
 		const lines = this.children[0].render(width);
-		this.reconcileTargets(containsRenderedTarget);
+		this.reconcileTargets(containsInputTarget);
 		return lines;
 	}
 
@@ -353,7 +364,7 @@ class ImageRendererPage extends ScrollPage {
 	}
 
 	private rememberStructure(component: Component): void {
-		this.structuralTargets.add(component);
+		this.knownTargets.add(component);
 		if (component instanceof MouseRegion) this.rememberStructure(component.child);
 		else if (component instanceof Container || component instanceof Box || component instanceof ScrollPage) {
 			for (const child of component.children) this.rememberStructure(child);
@@ -372,30 +383,31 @@ class ImageRendererPage extends ScrollPage {
 			childHost &&
 			child &&
 			this.targets.get(child) === target &&
-			this.isAttached(host, containsRenderedTarget) &&
-			this.isAttached(child, containsRenderedTarget) &&
-			containsRenderedTarget(childHost, child)
+			this.isAttached(host, containsInputTarget) &&
+			this.isAttached(child, containsInputTarget) &&
+			containsInputTarget(host, childHost) &&
+			containsInputTarget(childHost, child)
 		);
 	}
 
 	private isFocusAttached(target: GuardedTarget): boolean {
 		if (!this.isMounted || this.focus?.keyboard !== target) return false;
-		this.reconcileTargets(containsStructuralTarget);
+		this.reconcileTargets(containsCurrentTarget);
 		return this.focus?.keyboard === target;
 	}
 
 	private isAttached(target: Component, contains: ContainsTarget): boolean {
 		if (contains(this.renderer, target)) {
-			this.structuralTargets.add(target);
+			this.knownTargets.add(target);
 			return true;
 		}
-		if (this.structuralTargets.has(target)) return false;
+		if (this.knownTargets.has(target)) return false;
 		const delegate = this.delegatedHosts?.get(target)?.deref();
 		return !!delegate && contains(this.renderer, delegate);
 	}
 
 	private guardTarget(component: Component, host?: Component): GuardedTarget {
-		if (host && host !== component && !this.structuralTargets.has(component)) {
+		if (host && host !== component && !this.knownTargets.has(component)) {
 			this.delegatedHosts ??= new WeakMap();
 			this.delegatedHosts.set(component, new WeakRef(host));
 		}
@@ -439,7 +451,7 @@ class ImageRendererPage extends ScrollPage {
 			render: (width) =>
 				run((target, owner) => {
 					if (target !== owner.renderer) return [];
-					const lines = target.render(width);
+					const lines = owner.rootRenderRegion.render(width);
 					owner.rememberStructure(target);
 					return lines;
 				}) ?? [],
@@ -452,7 +464,7 @@ class ImageRendererPage extends ScrollPage {
 				const input = run((target, owner) => {
 					if (!owner.isFocusAttached(guarded)) return undefined;
 					const handler = target.handleInput;
-					if (!handler && owner.isMounted) owner.reconcileTargets(containsStructuralTarget);
+					if (!handler && owner.isMounted) owner.reconcileTargets(containsCurrentTarget);
 					return handler?.bind(target);
 				});
 				if (!input && !page.deref()?.row.isFallback) return undefined;
@@ -462,7 +474,7 @@ class ImageRendererPage extends ScrollPage {
 						try {
 							input?.(data);
 						} finally {
-							if (owner.isMounted) owner.reconcileTargets(containsStructuralTarget);
+							if (owner.isMounted) owner.reconcileTargets(containsCurrentTarget);
 						}
 					});
 			},
@@ -517,19 +529,19 @@ class ImageRendererPage extends ScrollPage {
 	private dispatchMouse(component: Component, event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		const result = dispatchMouseEvent(component, event);
 		if (!this.isMounted) return undefined;
-		this.reconcileTargets(containsStructuralTarget);
+		this.reconcileTargets(containsCurrentTarget);
 		if (!result) return undefined;
 		const { handled, capture, focus, render, target, focusTarget, forwardingHosts } = result;
 		const host =
 			event.type === "press" || capture || focus
-				? (forwardingHosts?.find((candidate) => this.structuralTargets.has(candidate)) ?? component)
+				? (forwardingHosts?.find((candidate) => this.knownTargets.has(candidate)) ?? component)
 				: undefined;
 		const child = this.guardTarget(target.component, host);
 		const guardedTarget = { ...target, component: child };
-		if (host && !child.reconcile(containsStructuralTarget)) return { handled: true, render, target: guardedTarget };
+		if (host && !child.reconcile(containsCurrentTarget)) return { handled: true, render, target: guardedTarget };
 		if (event.type === "press" || capture) this.pressed = child;
 		const keyboard = focusTarget ? this.guardTarget(focusTarget, host) : child;
-		const isFocused = focus && (keyboard === child || keyboard.reconcile(containsStructuralTarget));
+		const isFocused = focus && (keyboard === child || keyboard.reconcile(containsCurrentTarget));
 		let focusFallback: KeyboardFallback | undefined;
 		if (isFocused) {
 			if (this.focus && this.focus.source !== child) this.focus.keyboard.focused = false;
