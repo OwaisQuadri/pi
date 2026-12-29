@@ -162,6 +162,12 @@ export function createMcpToolDefinition(options: {
 	};
 }
 
+class McpResultComponent extends Container {
+	readonly spacer = new Spacer(1);
+	output?: Text | VisualLinePreview;
+	readonly fullOutputPath = new Text("", 0, 0);
+}
+
 /** Renderers of calls to an MCP tool, labeled `server/tool`, also used before the tool is registered. */
 export function createMcpToolRenderers(label: string): ToolRenderers {
 	return {
@@ -171,7 +177,8 @@ export function createMcpToolRenderers(label: string): ToolRenderers {
 			return component;
 		},
 		renderResult(result, options, theme, context) {
-			const component = (context.lastComponent as Container | undefined) ?? new Container();
+			const component =
+				context.lastComponent instanceof McpResultComponent ? context.lastComponent : new McpResultComponent();
 			component.clear();
 			const output = getTextOutput(result, context.showImages).trim();
 			if (!output) return component;
@@ -180,22 +187,29 @@ export function createMcpToolRenderers(label: string): ToolRenderers {
 				.split("\n")
 				.map((line) => theme.fg(color, line))
 				.join("\n");
-			component.addChild(new Spacer(1));
+			component.addChild(component.spacer);
 			if (options.expanded) {
-				component.addChild(new Text(styled, 0, 0));
+				if (!(component.output instanceof Text)) component.output = new Text("", 0, 0);
+				component.output.setText(styled);
+				component.addChild(component.output);
 			} else {
 				// Limit wrapped lines, not logical ones: MCP results are often one long JSON line.
-				component.addChild(
-					new VisualLinePreview({
-						text: styled,
+				if (!(component.output instanceof VisualLinePreview)) {
+					component.output = new VisualLinePreview({
+						text: "",
 						maxVisualLines: OUTPUT_PREVIEW_LINES,
 						keep: "start",
 						formatHint: (hidden) =>
 							`${theme.fg("muted", `... (${hidden} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`,
-					}),
-				);
+					});
+				}
+				component.output.update({ text: styled });
+				component.addChild(component.output);
 				const fullOutputPath = (result.details as McpToolDetails | undefined)?.fullOutputPath;
-				if (fullOutputPath) component.addChild(new Text(theme.fg("muted", `Full output: ${fullOutputPath}`), 0, 0));
+				if (fullOutputPath) {
+					component.fullOutputPath.setText(theme.fg("muted", `Full output: ${fullOutputPath}`));
+					component.addChild(component.fullOutputPath);
+				}
 			}
 			return component;
 		},

@@ -27,6 +27,21 @@ interface CodemodeRenderState {
 	scriptHighlighter?: CodeHighlighter;
 }
 
+class CodemodeCallComponent extends Container {
+	readonly title = new Text("", 0, 0);
+	script?: Text | VisualLinePreview;
+}
+
+class CodemodeResultComponent extends Container {
+	readonly callsSpacer = new Spacer(1);
+	readonly calls = new Text("", 0, 0);
+	readonly outputSpacer = new Spacer(1);
+	output?: Text | VisualLinePreview;
+	readonly fullOutputPath = new Text("", 0, 0);
+	readonly timerSpacer = new Spacer(1);
+	readonly timer = new Text("", 0, 0);
+}
+
 function expandHint(theme: Theme, hidden: number, noun: string): string {
 	return `${theme.fg("muted", `... (${hidden} more ${noun},`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
 }
@@ -77,35 +92,41 @@ export const codemodeRenderers: Pick<
 		// The code includes the `// @options:` line, so options show as part of the script.
 		const code = str((args as { code?: unknown } | undefined)?.code);
 		const title = theme.fg("toolTitle", theme.bold("codemode"));
-		const component = (context.lastComponent as Container | undefined) ?? new Container();
+		const component =
+			context.lastComponent instanceof CodemodeCallComponent ? context.lastComponent : new CodemodeCallComponent();
 		component.clear();
-		if (code === null) {
-			component.addChild(new Text(`${title} ${theme.fg("error", "[invalid arg]")}`, 0, 0));
-			return component;
-		}
-		component.addChild(new Text(title, 0, 0));
+		component.title.setText(code === null ? `${title} ${theme.fg("error", "[invalid arg]")}` : title);
+		component.addChild(component.title);
 		if (code) {
 			const state = context.state as CodemodeRenderState;
 			state.scriptHighlighter ??= new CodeHighlighter();
 			const highlighted = state.scriptHighlighter
 				.highlight(replaceTabs(code.replace(/\r/g, "").trimEnd()), "javascript")
 				.join("\n");
-			component.addChild(
-				context.expanded
-					? new Text(highlighted, 0, 0)
-					: new VisualLinePreview({
-							text: highlighted,
-							maxVisualLines: CODE_PREVIEW_LINES,
-							keep: "start",
-							formatHint: (hidden) => expandHint(theme, hidden, "lines"),
-						}),
-			);
+			if (context.expanded) {
+				if (!(component.script instanceof Text)) component.script = new Text("", 0, 0);
+				component.script.setText(highlighted);
+			} else {
+				if (!(component.script instanceof VisualLinePreview)) {
+					component.script = new VisualLinePreview({
+						text: "",
+						maxVisualLines: CODE_PREVIEW_LINES,
+						keep: "start",
+						formatHint: (hidden) => expandHint(theme, hidden, "lines"),
+					});
+				}
+				component.script.update({ text: highlighted });
+			}
+			component.addChild(component.script);
 		}
 		return component;
 	},
 	renderResult(result, options, theme, context) {
 		const timerText = toolTimerText(context, options.isPartial);
-		const component = (context.lastComponent as Container | undefined) ?? new Container();
+		const component =
+			context.lastComponent instanceof CodemodeResultComponent
+				? context.lastComponent
+				: new CodemodeResultComponent();
 		component.clear();
 		const calls = result.details?.calls ?? [];
 		if (calls.length > 0) {
@@ -122,8 +143,9 @@ export const codemodeRenderers: Pick<
 				const total = priced.reduce((sum, call) => sum + (call.cost ?? 0), 0);
 				lines.push(theme.fg("muted", `Model calls: ${formatCost(total)}`));
 			}
-			component.addChild(new Spacer(1));
-			component.addChild(new Text(lines.join("\n"), 0, 0));
+			component.calls.setText(lines.join("\n"));
+			component.addChild(component.callsSpacer);
+			component.addChild(component.calls);
 		}
 
 		// Drop the "Script completed\nWall time ...\nOutput:\n" header. Rejected input (invalid options)
@@ -139,27 +161,35 @@ export const codemodeRenderers: Pick<
 				.split("\n")
 				.map((line) => theme.fg(color, line))
 				.join("\n");
-			component.addChild(new Spacer(1));
+			component.addChild(component.outputSpacer);
 			if (options.expanded) {
-				component.addChild(new Text(styled, 0, 0));
+				if (!(component.output instanceof Text)) component.output = new Text("", 0, 0);
+				component.output.setText(styled);
+				component.addChild(component.output);
 			} else {
 				// Limit wrapped lines, not logical ones: script output is often one long JSON line.
-				component.addChild(
-					new VisualLinePreview({
-						text: styled,
+				if (!(component.output instanceof VisualLinePreview)) {
+					component.output = new VisualLinePreview({
+						text: "",
 						maxVisualLines: OUTPUT_PREVIEW_LINES,
 						keep: "start",
 						formatHint: (hidden) => expandHint(theme, hidden, "lines"),
-					}),
-				);
+					});
+				}
+				component.output.update({ text: styled });
+				component.addChild(component.output);
 				// The collapsed preview hides the truncation notice at the end, so name the file here.
 				const fullOutputPath = result.details?.fullOutputPath;
-				if (fullOutputPath) component.addChild(new Text(theme.fg("muted", `Full output: ${fullOutputPath}`), 0, 0));
+				if (fullOutputPath) {
+					component.fullOutputPath.setText(theme.fg("muted", `Full output: ${fullOutputPath}`));
+					component.addChild(component.fullOutputPath);
+				}
 			}
 		}
 		if (timerText) {
-			component.addChild(new Spacer(1));
-			component.addChild(new Text(theme.fg("muted", timerText), 0, 0));
+			component.timer.setText(theme.fg("muted", timerText));
+			component.addChild(component.timerSpacer);
+			component.addChild(component.timer);
 		}
 		return component;
 	},

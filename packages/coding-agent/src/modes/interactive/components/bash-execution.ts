@@ -14,7 +14,7 @@ import { stripAnsi } from "../../../utils/ansi.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
-import { truncateToVisualLines } from "./visual-truncate.ts";
+import { VisualLinePreview } from "./visual-truncate.ts";
 
 // Preview line limit when not expanded (matches tool execution behavior)
 const PREVIEW_LINES = 20;
@@ -30,6 +30,9 @@ export class BashExecutionComponent extends Container {
 	private fullOutputError?: string;
 	private expanded = false;
 	private contentContainer: Container;
+	private readonly header = new Text("", 0, 0);
+	private output?: Text | VisualLinePreview;
+	private readonly statusText = new Text("", 0, 0);
 	/** `dim` marks `!!` commands, whose output is excluded from the model context. */
 	private readonly colorKey: "dim" | "bashMode";
 	private outputPad: number;
@@ -142,36 +145,27 @@ export class BashExecutionComponent extends Container {
 		this.contentContainer.clear();
 
 		// Command header
-		const header = new Text(theme.fg(this.colorKey, theme.bold(`$ ${this.command}`)), this.outputPad, 0);
-		this.contentContainer.addChild(header);
+		this.header.setText(theme.fg(this.colorKey, theme.bold(`$ ${this.command}`)));
+		this.header.setPaddingX(this.outputPad);
+		this.contentContainer.addChild(this.header);
 
 		// Output
 		if (availableLines.length > 0) {
 			if (this.expanded) {
 				// Show all lines
 				const displayText = availableLines.map((line) => theme.fg("muted", line)).join("\n");
-				this.contentContainer.addChild(new Text(`\n${displayText}`, this.outputPad, 0));
+				if (!(this.output instanceof Text)) this.output = new Text("", 0, 0);
+				this.output.setText(`\n${displayText}`);
+				this.output.setPaddingX(this.outputPad);
 			} else {
 				// Use shared visual truncation utility with width-aware caching
 				const styledOutput = previewLogicalLines.map((line) => theme.fg("muted", line)).join("\n");
-				const styledInput = `\n${styledOutput}`;
-				let cachedWidth: number | undefined;
-				let cachedLines: readonly string[] | undefined;
-				this.contentContainer.addChild({
-					render: (width: number) => {
-						if (cachedLines === undefined || cachedWidth !== width) {
-							const result = truncateToVisualLines(styledInput, PREVIEW_LINES, width, this.outputPad);
-							cachedLines = result.visualLines;
-							cachedWidth = width;
-						}
-						return cachedLines ?? [];
-					},
-					invalidate: () => {
-						cachedWidth = undefined;
-						cachedLines = undefined;
-					},
-				});
+				if (!(this.output instanceof VisualLinePreview)) {
+					this.output = new VisualLinePreview({ text: "", maxVisualLines: PREVIEW_LINES, keep: "end" });
+				}
+				this.output.update({ text: `\n${styledOutput}`, paddingX: this.outputPad });
 			}
+			this.contentContainer.addChild(this.output);
 		}
 
 		// Loader or status
@@ -211,7 +205,9 @@ export class BashExecutionComponent extends Container {
 			}
 
 			if (statusParts.length > 0) {
-				this.contentContainer.addChild(new Text(`\n${statusParts.join("\n")}`, this.outputPad, 0));
+				this.statusText.setText(`\n${statusParts.join("\n")}`);
+				this.statusText.setPaddingX(this.outputPad);
+				this.contentContainer.addChild(this.statusText);
 			}
 		}
 	}
