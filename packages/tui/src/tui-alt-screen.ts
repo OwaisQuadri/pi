@@ -1294,9 +1294,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			segments.push({ start, end, selectable: segment.isWordLike === true || joiner, joiner });
 			start = end;
 		}
-		const clickedSegmentIndex = segments.findIndex(
-			(segment) => point.col >= segment.start && point.col < segment.end,
-		);
+		const col = point.col - (point.leadingGap ?? 0);
+		const clickedSegmentIndex = segments.findIndex((segment) => col >= segment.start && col < segment.end);
 		if (clickedSegmentIndex < 0) return undefined;
 
 		const canJoin = (
@@ -1572,12 +1571,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const last = selection.end.pageMarker;
 		const document = this.selectionDocument;
 		if (!document) return;
-		if (selectionCrossesColumns(first, last)) {
+		const isInOneStack = first.index === last.index && last.row <= (document.selectionColumnRows(first)?.end ?? -1);
+		const isFromMargin = start.leadingGap !== undefined || end.leadingGap !== undefined;
+		if (selectionCrossesColumns(first, last) || (isInOneStack && isFromMargin)) {
 			this.selectionSpans =
 				document.readSelectionColumns(first, (rows) => this.captureColumnRows(rows, start, end)) ?? [];
 			return;
 		}
-		if (first.index === last.index && last.row <= (document.selectionColumnRows(first)?.end ?? -1)) return;
+		if (isInOneStack) return;
 		const middle = previous?.findIndex((span) => span.skipColumns) ?? -1;
 		const before =
 			previous && middle >= 0 && previous[middle].start === start && previous[middle].skipColumns?.start
@@ -1625,7 +1626,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const initial = row === first && from;
 			let start = initial || source(0);
 			if (!start) return [];
-			let gapBefore = !initial && start.col ? { width: start.col, newLine: true } : undefined;
+			const leadingGap = start.leadingGap ?? 0;
+			const gapWidth = initial ? leadingGap : start.col - leadingGap;
+			let gapBefore = gapWidth ? { width: gapWidth, newLine: true } : undefined;
 			while (start.pageMarker) {
 				const edge = selectionColumnBreak(start.pageMarker, "after");
 				if (!edge || edge.col > end.col || (edge.col === end.col && end.boundary)) break;

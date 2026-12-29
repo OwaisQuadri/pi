@@ -532,6 +532,11 @@ export class PagedDocument extends Container {
 		return { index: low, row: row - this.pages[low].top };
 	}
 
+	/** Where a scroll to `top` starts: 0 is always page 0, whose stored height may be a stale zero. */
+	private startAt(top: number): Position {
+		return top === 0 ? { index: 0, row: 0 } : this.position(top);
+	}
+
 	private updateTops(): void {
 		let top = 0;
 		for (const page of this.pages) {
@@ -866,7 +871,7 @@ export class PagedDocument extends Container {
 		if (previousContent && !toEnd) {
 			this.topMarker = this.markerAt(0, top, previousContent, undefined, isResized ? resizeAnchor : undefined);
 		}
-		let position = top === 0 ? { index: 0, row: 0 } : this.position(top);
+		let position = this.startAt(top);
 		const anchorPage = this.pages[position.index];
 		const previous = anchorPage.output;
 		const isLayoutChanged =
@@ -953,10 +958,11 @@ export class PagedDocument extends Container {
 			if (target) return target;
 			this.jump = undefined;
 			if (this.topMarker && (jump || top === this.lastTop)) {
-				return this.resolve(this.topMarker, "temporary") ?? this.position(top);
+				return this.resolve(this.topMarker, "temporary") ?? this.startAt(top);
 			}
 		}
-		return this.jump ? { index: this.jump.index, row: this.jump.row } : this.position(top);
+		if (this.jump) return { index: this.jump.index, row: this.jump.row };
+		return isReset || top !== this.lastTop ? this.startAt(top) : this.position(top);
 	}
 
 	scrollBy(top: number, viewport: number, lines: number) {
@@ -1062,7 +1068,7 @@ export class PagedDocument extends Container {
 	findRow(top: number, viewport: number, direction: -1 | 1, pattern: RegExp): boolean {
 		const from = this.startPosition(top, viewport);
 		if (!from) return false;
-		if (this.jump === "end" || (!this.jump && top !== this.lastTop)) {
+		if (this.jump === "end" || (!this.jump && (top === 0 || top !== this.lastTop))) {
 			this.fillViewport(from, viewport);
 		} else if (this.jump?.prompt) {
 			this.fitViewport(from, viewport, this.jump.prompt.pageHeight, (index) =>
