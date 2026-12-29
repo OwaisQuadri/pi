@@ -15,14 +15,18 @@ import { randomUUID } from "crypto";
 import {
 	appendFileSync,
 	closeSync,
+	constants,
+	copyFileSync,
 	createReadStream,
 	existsSync,
+	linkSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readSync,
 	type Stats,
 	statSync,
+	unlinkSync,
 	writeFileSync,
 } from "fs";
 import { readdir, stat } from "fs/promises";
@@ -38,6 +42,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "./messages.ts";
+import { SessionImages } from "./session-image.ts";
 export const CURRENT_SESSION_VERSION = 3;
 
 export interface SessionHeader {
@@ -632,6 +637,16 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	if (!existsSync(resolvedFilePath)) return [];
 
 	const entries: FileEntry[] = [];
+	let images: SessionImages | undefined;
+	function addLine(line: string): void {
+		const entry = parseSessionEntryLine(line);
+		if (!entry) return;
+		if (entries.length === 0 && entry.type === "session" && entry.version === CURRENT_SESSION_VERSION) {
+			images = new SessionImages();
+		}
+		entries.push(images ? images.store(entry, line.length) : entry);
+	}
+
 	const pending: Buffer[] = [];
 	const fd = openSync(resolvedFilePath, "r");
 	try {
@@ -654,17 +669,13 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 					line = Buffer.concat(pending).toString("utf8");
 					pending.length = 0;
 				}
-				const entry = parseSessionEntryLine(line);
-				if (entry) entries.push(entry);
+				addLine(line);
 				lineStart = newlineIndex + 1;
 			}
 			if (lineStart < bytesRead) pending.push(Buffer.from(chunk.subarray(lineStart)));
 		}
 
-		if (pending.length > 0) {
-			const finalEntry = parseSessionEntryLine(Buffer.concat(pending).toString("utf8"));
-			if (finalEntry) entries.push(finalEntry);
-		}
+		if (pending.length > 0) addLine(Buffer.concat(pending).toString("utf8"));
 	} finally {
 		closeSync(fd);
 	}
@@ -991,6 +1002,37 @@ async function listSessionsFromDir(
 	}
 }
 
+function writeSessionEntries(fd: number, entries: Iterable<FileEntry>): void {
+	try {
+		for (const entry of entries) {
+			writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function writeNewSessionFile(file: string, entries: Iterable<FileEntry>): void {
+	const dir = dirname(file);
+	mkdirSync(dir, { recursive: true });
+	const temporary = join(dir, `.pi-session-${randomUUID()}.tmp`);
+	const fd = openSync(temporary, "wx", 0o600);
+	try {
+		writeSessionEntries(fd, entries);
+		try {
+			linkSync(temporary, file);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOTSUP" && code !== "ENOSYS" && code !== "EPERM" && code !== "EINVAL") throw error;
+			copyFileSync(temporary, file, constants.COPYFILE_EXCL);
+		}
+	} finally {
+		try {
+			unlinkSync(temporary);
+		} catch {}
+	}
+}
+
 /**
  * Manages conversation sessions as append-only trees stored in JSONL files.
  *
@@ -1152,14 +1194,7 @@ export class SessionManager {
 	private _rewriteFile(): void {
 		if (!this.persist || !this.sessionFile) return;
 		mkdirSync(dirname(this.sessionFile), { recursive: true });
-		const fd = openSync(this.sessionFile, "w");
-		try {
-			for (const entry of this.fileEntries) {
-				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
-			}
-		} finally {
-			closeSync(fd);
-		}
+		writeSessionEntries(openSync(this.sessionFile, "w"), this.fileEntries);
 	}
 
 	isPersisted(): boolean {
@@ -1199,27 +1234,19 @@ export class SessionManager {
 	 * closing pi without chatting leaves no file behind. Starting at the user message (not the
 	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
 	 */
-	private _hasConversation(): boolean {
-		return this.fileEntries.some(
+	private _flushConversation(file: string, entries: FileEntry[]): boolean {
+		const hasConversation = entries.some(
 			(e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"),
 		);
+		if (hasConversation) writeNewSessionFile(file, entries);
+		return hasConversation;
 	}
 
 	_persist(entry: SessionEntry): void {
 		if (!this.persist || !this.sessionFile) return;
 
 		if (!this.flushed) {
-			if (!this._hasConversation()) return;
-			mkdirSync(dirname(this.sessionFile), { recursive: true });
-			const fd = openSync(this.sessionFile, "wx");
-			try {
-				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
-				}
-			} finally {
-				closeSync(fd);
-			}
-			this.flushed = true;
+			this.flushed = this._flushConversation(this.sessionFile, this.fileEntries);
 		} else {
 			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
 		}
@@ -1765,19 +1792,12 @@ export class SessionManager {
 				parentId = labelEntry.id;
 			}
 
-			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
+			const entries = [header, ...pathWithoutLabels, ...labelEntries];
+			this.flushed = this._flushConversation(newSessionFile, entries);
+			this.fileEntries = entries;
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
 			this._buildIndex();
-
-			// Use the same rule as _persist(): write now if the branched path already
-			// has a conversation, otherwise let _persist() create the file later.
-			if (this._hasConversation()) {
-				this._rewriteFile();
-				this.flushed = true;
-			} else {
-				this.flushed = false;
-			}
 
 			return newSessionFile;
 		}
@@ -1885,9 +1905,6 @@ export class SessionManager {
 		}
 
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(resolvedTargetCwd);
-		if (!existsSync(dir)) {
-			mkdirSync(dir, { recursive: true });
-		}
 
 		// Create new session file with new ID but forked content
 		if (options?.id !== undefined) {
@@ -1907,19 +1924,13 @@ export class SessionManager {
 			cwd: resolvedTargetCwd,
 			parentSession: resolvedSourcePath,
 		};
-		// Write the header and all non-header entries through one fd. Reopening the file per entry
-		// is slow where open/close is expensive (e.g. filesystem security monitors).
-		const fd = openSync(newSessionFile, "wx");
-		try {
-			writeFileSync(fd, `${JSON.stringify(newHeader)}\n`);
+		function* forkEntries(): Iterable<FileEntry> {
+			yield newHeader;
 			for (const entry of sourceEntries) {
-				if (entry.type !== "session") {
-					writeFileSync(fd, `${JSON.stringify(entry)}\n`);
-				}
+				if (entry.type !== "session") yield entry;
 			}
-		} finally {
-			closeSync(fd);
 		}
+		writeNewSessionFile(newSessionFile, forkEntries());
 
 		return new SessionManager(resolvedTargetCwd, sessionDir, newSessionFile, true);
 	}
