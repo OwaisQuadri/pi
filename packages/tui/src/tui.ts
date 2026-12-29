@@ -1370,9 +1370,14 @@ interface RenderedHost {
 	isWhole: boolean;
 }
 
+interface ReturnedHosts {
+	hosts: readonly RenderedHost[];
+	renderedOutputs: readonly { host: WeakRef<Component>; lines: WeakRef<readonly string[]> }[];
+}
+
 const outputHosts = new WeakMap<readonly string[], WeakRef<Component>>();
 const renderedHosts = new WeakMap<Component, readonly RenderedHost[]>();
-const returnedHosts = new WeakMap<Component, WeakMap<readonly string[], readonly RenderedHost[]>>();
+const returnedHosts = new WeakMap<Component, WeakMap<readonly string[], ReturnedHosts>>();
 const candidateOutputs = new WeakMap<Component, readonly HostOutput[]>();
 const renderOutputs: RenderOutput[] = [];
 let renderDepth = 0;
@@ -1472,10 +1477,8 @@ function findRenderedHosts(
 	component: Component,
 	lines: readonly string[],
 	start: number,
+	returned: readonly RenderedHost[] | undefined,
 ): readonly RenderedHost[] | undefined {
-	const returned = returnedHosts.get(component)?.get(lines);
-	const isCached = renderOutputs.length === start;
-	if (isCached && returned) return returned;
 	let owner: Component | undefined;
 	for (let index = renderOutputs.length - 1; index >= start && !owner; index--) {
 		if (renderOutputs[index].lines === lines) owner = renderOutputs[index].host;
@@ -1483,7 +1486,7 @@ function findRenderedHosts(
 	owner ??= outputHosts.get(lines)?.deref();
 	if (owner) return owner === component ? undefined : [{ host: new WeakRef(owner), y: 0, isWhole: true }];
 	// Without any host rendered, equal text alone could be a replacement that is not a host.
-	if (isCached || !lines.length) return undefined;
+	if (renderOutputs.length === start || !lines.length) return undefined;
 	const remembered = candidateOutputs.get(component);
 	if (!remembered) return undefined;
 	const text = visibleText(lines);
@@ -1491,7 +1494,7 @@ function findRenderedHosts(
 	const whole = findWholeHost(component, text, lines.length, rendered);
 	if (whole) return whole;
 	const slices = findHostSlices(component, text, rendered);
-	if (!slices.length && returned) return returned;
+	if (!slices.length && returned?.length) return returned;
 	const cached = remembered.flatMap((output) => {
 		const host = output.host.deref();
 		const cachedLines = output.lines.deref();
@@ -1500,24 +1503,43 @@ function findRenderedHosts(
 	return findWholeHost(component, text, lines.length, cached) ?? slices;
 }
 
+function hasNoNewOutput({ renderedOutputs }: ReturnedHosts, start: number): boolean {
+	const count = renderOutputs.length - start;
+	if (!count) return true;
+	return (
+		renderedOutputs.length === count &&
+		renderedOutputs.every(({ host, lines }, index) => {
+			const output = renderOutputs[start + index];
+			return host.deref() === output.host && lines.deref() === output.lines;
+		})
+	);
+}
+
+function updateRenderedHosts(component: Component, lines: readonly string[], start: number): void {
+	let returned = returnedHosts.get(component);
+	const saved = returned?.get(lines);
+	const isUnchanged = !!saved && hasNoNewOutput(saved, start);
+	const hosts = isUnchanged ? saved.hosts : findRenderedHosts(component, lines, start, saved?.hosts);
+	if (hosts?.length) renderedHosts.set(component, hosts);
+	else renderedHosts.delete(component);
+	if (isUnchanged || !hosts) return;
+	if (!returned) {
+		returned = new WeakMap();
+		returnedHosts.set(component, returned);
+	}
+	const renderedOutputs = renderOutputs
+		.slice(start)
+		.map((output) => ({ host: new WeakRef(output.host), lines: new WeakRef(output.lines) }));
+	returned.set(lines, { hosts, renderedOutputs });
+}
+
 export function renderComponent(component: Component, width: number): readonly string[] {
 	const start = renderOutputs.length;
 	renderDepth++;
 	try {
 		const lines = component.render(width);
 		rememberCandidates(component, width, start);
-		const hosts = findRenderedHosts(component, lines, start);
-		if (!hosts?.length) {
-			renderedHosts.delete(component);
-			return lines;
-		}
-		renderedHosts.set(component, hosts);
-		let returned = returnedHosts.get(component);
-		if (!returned) {
-			returned = new WeakMap();
-			returnedHosts.set(component, returned);
-		}
-		returned.set(lines, hosts);
+		updateRenderedHosts(component, lines, start);
 		return lines;
 	} finally {
 		if (renderOutputs.length !== start) renderOutputs.length = start;
