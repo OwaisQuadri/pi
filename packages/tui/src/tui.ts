@@ -583,9 +583,22 @@ export class ChildLines {
 			}
 			if (cell && entry.kind === "columns") {
 				const col = cell.col - columnStart - (cell.boundary ? 1 : 0);
-				column = entry.columns.findLast(
-					({ x, y, width, height }) => width > 0 && col >= x && offset >= y && offset < y + height,
-				);
+				if (cell.sourceStart) {
+					const line = entry.lines[offset];
+					column = entry.columns.find(
+						({ x, y, width, height }) =>
+							width > 0 &&
+							x + width > col &&
+							offset >= y &&
+							offset < y + height &&
+							stripTerminalSequences(sliceByColumn(line, x, width, true)).trim() !== "",
+					);
+					if (column) cell.col = columnStart + Math.max(col, column.x);
+				} else {
+					column = entry.columns.findLast(
+						({ x, y, width, height }) => width > 0 && col >= x && offset >= y && offset < y + height,
+					);
+				}
 				if (column) {
 					const line = sliceByColumn(entry.lines[offset], column.x, column.width, true);
 					const end = column.x + (visibleWidth(stripTerminalSequences(line).trimEnd()) || column.width);
@@ -607,7 +620,13 @@ export class ChildLines {
 			}
 			if (cell) {
 				const origin = columnStart + (entry.selectionX ?? 0);
-				normalizeCellPadding(cell, origin, component[SELECTION_ROWS]?.get(offset));
+				const metadata = component[SELECTION_ROWS]?.get(offset);
+				if (cell.sourceStart) {
+					const line = stripTerminalSequences(entry.lines[offset]);
+					const start = selectionSourceStart(line, cell.col - columnStart, metadata, entry.selectionX);
+					if (start !== undefined) cell.col = columnStart + start;
+				}
+				normalizeCellPadding(cell, origin, metadata);
 				const target = selectionPosition(component, entry, {
 					kind: "column",
 					row: offset,
@@ -724,6 +743,7 @@ export interface ChildLinesCell {
 	col: number;
 	boundary?: boolean;
 	columnGapEnd?: number;
+	sourceStart?: boolean;
 }
 
 interface TableCell {
@@ -778,6 +798,19 @@ function normalizeCellPadding(cell: ChildLinesCell, origin: number, metadata: Se
 		const next = tableCellColumns(metadata, index + 1, origin);
 		if (next && next.start < next.end) cell.columnGapEnd = next.start;
 	}
+}
+
+export function selectionSourceStart(line: string, from: number, row?: SelectionRow, origin = 0): number | undefined {
+	const bars = selectionBarIndices(line, row, origin);
+	let col = 0;
+	let index = 0;
+	for (const { segment } of getGraphemeSegmenter().segment(line)) {
+		const count = segment.replace(/\s/g, "").length;
+		if (col >= from && count && !bars.includes(index)) return col;
+		index += count;
+		col += visibleWidth(segment);
+	}
+	return undefined;
 }
 
 const noSelectionBars: readonly number[] = [];
@@ -1225,31 +1258,52 @@ export function renderChildLines(
 
 const outputHosts = new WeakMap<readonly string[], WeakRef<Component>>();
 const renderedHosts = new WeakMap<Component, { host: WeakRef<Component>; lines: WeakRef<readonly string[]> }>();
-let currentRenderHost: WeakRef<Component> | undefined;
+const renderOutputs: (readonly string[])[] = [];
+let renderDepth = 0;
 
 export function recordHostOutput<Lines extends readonly string[]>(host: Component, lines: Lines): Lines {
-	let owner = outputHosts.get(lines);
-	if (owner?.deref() !== host) {
-		owner = new WeakRef(host);
-		outputHosts.set(lines, owner);
-	}
-	currentRenderHost = owner;
+	if (outputHosts.get(lines)?.deref() !== host) outputHosts.set(lines, new WeakRef(host));
+	if (renderDepth) renderOutputs.push(lines);
 	return lines;
 }
 
+function sameVisibleLines(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let row = 0; row < a.length; row++) {
+		if (a[row] !== b[row] && stripTerminalSequences(a[row]) !== stripTerminalSequences(b[row])) return false;
+	}
+	return true;
+}
+
+function transformedOutputHost(lines: readonly string[], start: number): WeakRef<Component> | undefined {
+	if (renderOutputs.length === start + 1) return outputHosts.get(renderOutputs[start]);
+	let match: WeakRef<Component> | undefined;
+	for (let index = start; index < renderOutputs.length; index++) {
+		const candidate = renderOutputs[index];
+		if (!sameVisibleLines(candidate, lines)) continue;
+		const host = outputHosts.get(candidate);
+		if (match && match.deref() !== host?.deref()) return undefined;
+		match = host;
+	}
+	return match;
+}
+
 export function renderComponent(component: Component, width: number): readonly string[] {
-	const outerHost = currentRenderHost;
-	currentRenderHost = undefined;
+	const start = renderOutputs.length;
+	renderDepth++;
 	try {
 		const lines = component.render(width);
-		const host = outputHosts.get(lines) ?? currentRenderHost;
+		const host = outputHosts.get(lines) ?? transformedOutputHost(lines, start);
 		const previous = renderedHosts.get(component);
-		if (previous && previous.lines.deref() === lines && (!host || previous.host === host)) return lines;
+		if (previous && previous.lines.deref() === lines) {
+			if (previous.host === host || (!host && renderOutputs.length === start)) return lines;
+		}
 		if (host && host.deref() !== component) renderedHosts.set(component, { host, lines: new WeakRef(lines) });
 		else if (previous) renderedHosts.delete(component);
 		return lines;
 	} finally {
-		currentRenderHost = outerHost;
+		if (renderOutputs.length !== start) renderOutputs.length = start;
+		renderDepth--;
 	}
 }
 

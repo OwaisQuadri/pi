@@ -25,7 +25,7 @@ export class HStack extends Stack {
 		if (entries.length === 0) return recordHostOutput(this, []);
 
 		const intrinsicWidths = entries.map((entry) => {
-			const lines = entry.component.render(safeWidth);
+			const lines = renderComponent(entry.component, safeWidth);
 			return lines.reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
 		});
 		const widths = allocateStackSizes(entries, intrinsicWidths, safeWidth, this.gap);
