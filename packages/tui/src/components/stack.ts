@@ -97,6 +97,11 @@ export abstract class Stack extends Container {
 		return this.renderedRegions;
 	}
 
+	/** Whether a missing region can mean that the child is hidden, not that it was added since the last render. */
+	hasVisibilityOption(component: Component): boolean {
+		return this.entries.some((entry) => entry.component === component && entry.visible !== undefined);
+	}
+
 	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		for (const region of this.renderedRegions) {
 			const { component, width, height } = region;

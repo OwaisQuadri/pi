@@ -8,7 +8,7 @@ import {
 	dispatchMouseEvent,
 	dispatchMouseToChildLines,
 	getRenderedChildLines,
-	getRenderedHost,
+	getRenderedHosts,
 	isPlainContainer,
 	PRESERVES_CHILD_LAYOUT,
 	renderChildLines,
@@ -49,8 +49,14 @@ export function containsTarget(
 	if (root instanceof ScrollPage) return root.containsTarget(target);
 	if (root instanceof PagedDocument) return root.containsTarget(target, height);
 	if (root instanceof MouseRegion) return containsTarget(root.child, target, height, scope);
-	const host = scope === "input" && getRenderedHost(root);
-	if (host) return containsInputTarget(host, target, height);
+	const hosts = scope === "input" ? getRenderedHosts(root) : undefined;
+	if (hosts) {
+		const isInHost = hosts.some(({ host, y }) => {
+			const component = host.deref();
+			return !!component && y < height && containsInputTarget(component, target, height - y);
+		});
+		if (isInHost || hosts[0].isWhole) return isInHost;
+	}
 	let regions = root instanceof Stack ? root.childRegions : root[VERTICAL_REGIONS]?.(height);
 	const container =
 		root instanceof Stack ||
@@ -73,6 +79,31 @@ export function containsTarget(
 	return false;
 }
 
+/** Whether `target` is in a child added since its parent was painted. Such a child has no region until the next paint. */
+export function containsPendingTarget(root: Component, target: Component): boolean {
+	if (root instanceof ScrollPage || root instanceof PagedDocument) return root.containsPendingTarget(target);
+	if (root instanceof MouseRegion) return containsPendingTarget(root.child, target);
+	const hosts = getRenderedHosts(root);
+	const isInHost = hosts?.some(({ host }) => {
+		const component = host.deref();
+		return !!component && containsPendingTarget(component, target);
+	});
+	if (isInHost) return true;
+	const regions =
+		root instanceof Stack
+			? root.childRegions
+			: (getRenderedChildLines(root)?.regions(0) ?? root[VERTICAL_REGIONS]?.(0));
+	if (hosts?.[0].isWhole || !(root instanceof Container || root instanceof Box)) return false;
+	const painted = regions && new Set(regions.map(({ component }) => component));
+	return root.children.some((child) => {
+		if (painted && !painted.has(child)) {
+			if (root instanceof Stack && root.hasVisibilityOption(child)) return false;
+			if (containsInputTarget(child, target)) return true;
+		}
+		return containsPendingTarget(child, target);
+	});
+}
+
 function ownsChild(children: readonly Component[], component: Component, target: Component): boolean {
 	return (
 		children.includes(component) ||
@@ -85,9 +116,16 @@ function ownsChild(children: readonly Component[], component: Component, target:
 function trackInputTargets(component: Component, targets?: WeakSet<Component>): void {
 	if ("handleInput" in component) pageTargets.add(component);
 	targets?.add(component);
-	const host = component instanceof MouseRegion ? component.child : getRenderedHost(component);
-	if (host) trackInputTargets(host, targets);
-	else if (component instanceof Container || component instanceof Box) {
+	if (component instanceof MouseRegion) {
+		trackInputTargets(component.child, targets);
+		return;
+	}
+	const hosts = getRenderedHosts(component);
+	for (const { host } of hosts ?? []) {
+		const hosted = host.deref();
+		if (hosted) trackInputTargets(hosted, targets);
+	}
+	if (!hosts?.[0].isWhole && (component instanceof Container || component instanceof Box)) {
 		for (const child of component.children) trackInputTargets(child, targets);
 	}
 }
@@ -129,6 +167,10 @@ export class ScrollPage implements Component {
 			}
 		}
 		return containsInputTarget(this.content, target);
+	}
+
+	containsPendingTarget(target: Component): boolean {
+		return this.content !== undefined && containsPendingTarget(this.content, target);
 	}
 
 	private trackMouseComponent(component: Component, forwardingHosts?: readonly Component[]): void {
@@ -270,7 +312,7 @@ export function selectionCrossesColumns(start: PageMarker, end: PageMarker): boo
 	return (
 		first.tableCell !== undefined &&
 		first.tableCell.row === last.tableCell?.row &&
-		first.tableCell.column !== last.tableCell.column &&
+		(first.tableCell.column !== last.tableCell.column || (last.kind === "prefix" && start.row !== end.row)) &&
 		from.length === to.length &&
 		sharedPathLength(from, to) === from.length
 	);
@@ -399,6 +441,18 @@ export class PagedDocument extends Container {
 			if (!(source instanceof ScrollPage)) return inGroup(output, top);
 			return containsTarget(source, target) && this.body.children.includes(source);
 		});
+	}
+
+	containsPendingTarget(target: Component): boolean {
+		if (!this.pages.length && !this.fullOutput) return false;
+		const painted = this.fullOutput?.children ?? this.lastChildren;
+		return (
+			this.header.some((child) => containsPendingTarget(child, target)) ||
+			this.body.children.some(
+				(child) =>
+					(containsInputTarget(child, target) && !painted.includes(child)) || containsPendingTarget(child, target),
+			)
+		);
 	}
 
 	override invalidate(): void {
@@ -1094,6 +1148,17 @@ export class PagedDocument extends Container {
 		return false;
 	}
 
+	/** Whether the prompt found by findRow() is on the last screen, where the next layout clamps it to the end. */
+	isPromptAtEnd(viewport: number): boolean {
+		if (!this.jump || this.jump === "end" || !this.jump.prompt) return false;
+		let { index } = this.jump;
+		let rows = this.jump.prompt.pageHeight - this.jump.row;
+		while (rows <= viewport && ++index < this.pages.length) {
+			rows += this.withOutput(index, (output) => output.height);
+		}
+		return rows <= viewport;
+	}
+
 	private withOutput<T>(index: number, read: (output: ChildLines) => T): T {
 		const { source, output } = this.pages[index];
 		if (output) return read(output);
@@ -1137,13 +1202,14 @@ export class PagedDocument extends Container {
 	visitRows(
 		start: number | PageMarker,
 		end: number | PageMarker,
-		visit: (line: string, row: number, isStart: boolean, isEnd: boolean) => void,
+		visit: (line: string, rowOffset: number, isEnd: boolean) => void,
 		skipColumns?: { start: boolean; end: boolean },
 	): boolean {
 		if (!this.pages.length) return false;
 		const from = typeof start === "number" ? this.position(start) : this.resolve(start, "highlight");
 		const to = typeof end === "number" ? this.position(end) : this.resolve(end, "highlight");
 		if (!from || !to) return false;
+		let pageOffset = 0;
 		for (let index = from.index; index <= to.index; index++) {
 			const isValid = this.withOutput(index, (output) => {
 				const lines = output.joinLines();
@@ -1155,6 +1221,7 @@ export class PagedDocument extends Container {
 				if (index === to.index)
 					last = isCold && typeof end !== "number" ? this.localRow(end, index, output) : to.row;
 				if (first === undefined || last === undefined) return false;
+				if (index === from.index) pageOffset = -first;
 				let begin = first;
 				let limit = last;
 				if (skipColumns?.start && index === from.index && typeof start !== "number") {
@@ -1168,10 +1235,9 @@ export class PagedDocument extends Container {
 					limit = rows.start - 1;
 				}
 				for (let row = begin; row <= limit && row < lines.length; row++) {
-					const isStart = index === from.index && row === first;
-					const isEnd = index === to.index && row === last;
-					visit(lines[row], isStart || isEnd ? this.pages[index].top + row : -1, isStart, isEnd);
+					visit(lines[row], pageOffset + row, index === to.index && row === last);
 				}
+				pageOffset += lines.length;
 				return true;
 			});
 			if (!isValid) return false;
