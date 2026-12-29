@@ -414,8 +414,7 @@ it("customMessage_expandedBeforeColdSearch_skipsCollapsedImageRead", () => {
 	mode.setToolsExpanded(true);
 	ui.renderNow();
 	expect(pages()[0].isMounted).toBe(false);
-	terminal.sendInput("\x1b[102;6u");
-	terminal.sendInput("expanded detail");
+	searchHistory(terminal, "expanded detail");
 	ui.renderNow();
 	expect(screen()).toContain("1/1");
 	terminal.sendInput("\x1b");
@@ -1849,8 +1848,7 @@ it("handleEvent_copiedCustomContent_keepsWarningAfterRebuild", { skip: process.p
 	mode.rebuildChatFromMessages();
 	ui.renderNow();
 	expect(screen()).toContain("open preview");
-	terminal.sendInput("\x1b[102;6u");
-	terminal.sendInput("unavailable");
+	searchHistory(terminal, "unavailable");
 	ui.renderNow();
 	expect(screen()).toContain("1/1");
 	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
@@ -2311,8 +2309,7 @@ function expandedToolFixture() {
 			result: { content, details: undefined },
 		});
 	function checkSearch() {
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("expanded detail");
+		searchHistory(terminal, "expanded detail");
 		ui.renderNow();
 		expect(screen()).toContain("1/1");
 		terminal.sendInput("\x1b");
