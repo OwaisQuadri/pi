@@ -17,6 +17,12 @@ import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
 
 const BASH_PREVIEW_LINES = 5;
 export const BASH_UPDATE_THROTTLE_MS = 100;
+class BashResultRenderComponent extends Container {
+	readonly spacer = new Spacer(1);
+	output?: Text | VisualLinePreview;
+	readonly warnings = new Text("", 0, 0);
+	readonly timer = new Text("", 0, 0);
+}
 function formatShellCall(args: { command?: string; timeout?: number } | undefined, prompt: string): string {
 	const command = str(args?.command);
 	const timeout = args?.timeout as number | undefined;
@@ -25,7 +31,7 @@ function formatShellCall(args: { command?: string; timeout?: number } | undefine
 	return theme.fg("toolTitle", theme.bold(`${prompt} ${commandDisplay}`)) + timeoutSuffix;
 }
 function rebuildBashResultRenderComponent(
-	component: Container,
+	component: BashResultRenderComponent,
 	result: {
 		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 		details?: BashToolDetails;
@@ -56,20 +62,23 @@ function rebuildBashResultRenderComponent(
 			.join("\n");
 
 		if (options.expanded) {
-			component.addChild(new Text(`\n${styledOutput}`, 0, 0));
+			if (!(component.output instanceof Text)) component.output = new Text("", 0, 0);
+			component.output.setText(`\n${styledOutput}`);
 		} else {
-			component.addChild(new Spacer(1));
-			component.addChild(
-				new VisualLinePreview({
-					text: styledOutput,
+			if (!(component.output instanceof VisualLinePreview)) {
+				component.output = new VisualLinePreview({
+					text: "",
 					maxVisualLines: BASH_PREVIEW_LINES,
 					keep: "end",
 					formatHint: (hidden) =>
 						theme.fg("muted", `... (${hidden} earlier lines,`) +
 						` ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`,
-				}),
-			);
+				});
+			}
+			component.output.update({ text: styledOutput });
+			component.addChild(component.spacer);
 		}
+		component.addChild(component.output);
 	}
 
 	if (truncation?.truncated || fullOutputPath || fullOutputError) {
@@ -88,10 +97,14 @@ function rebuildBashResultRenderComponent(
 				);
 			}
 		}
-		component.addChild(new Text(`\n${theme.fg("warning", `[${warnings.join(". ")}]`)}`, 0, 0));
+		component.warnings.setText(`\n${theme.fg("warning", `[${warnings.join(". ")}]`)}`);
+		component.addChild(component.warnings);
 	}
 
-	if (timerText) component.addChild(new Text(`\n${theme.fg("muted", timerText)}`, 0, 0));
+	if (timerText) {
+		component.timer.setText(`\n${theme.fg("muted", timerText)}`);
+		component.addChild(component.timer);
+	}
 }
 
 /** Shell renderers are shared by bash and powershell, which differ only in the prompt they display. */
@@ -105,7 +118,10 @@ export function createShellRenderers(prompt: string): Pick<ToolDefinition<any, a
 		},
 		renderResult(result, options, _theme, context) {
 			const timerText = toolTimerText(context, options.isPartial);
-			const component = (context.lastComponent as Container | undefined) ?? new Container();
+			const component =
+				context.lastComponent instanceof BashResultRenderComponent
+					? context.lastComponent
+					: new BashResultRenderComponent();
 			rebuildBashResultRenderComponent(component, result as any, options, context.showImages, timerText);
 			component.invalidate();
 			return component;

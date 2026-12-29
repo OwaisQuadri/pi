@@ -58,7 +58,8 @@ export interface VisualLinePreviewOptions {
 	/** Which visual lines to keep. The hint goes before kept end lines and after kept start lines. */
 	keep: "start" | "end";
 	/** Styled hint line for the given number of hidden visual lines. */
-	formatHint: (hidden: number) => string;
+	formatHint?: (hidden: number) => string;
+	paddingX?: number;
 }
 
 /**
@@ -75,12 +76,17 @@ export class VisualLinePreview implements Component {
 		this.options = options;
 	}
 
+	update(options: Partial<VisualLinePreviewOptions>): void {
+		this.options = { ...this.options, ...options };
+		this.invalidate();
+	}
+
 	render(width: number): readonly string[] {
 		if (this.cachedLines === undefined || this.cachedWidth !== width) {
-			const { text, maxVisualLines, keep, formatHint } = this.options;
-			const preview = truncateToVisualLines(text, maxVisualLines, width, 0, keep);
+			const { text, maxVisualLines, keep, formatHint, paddingX } = this.options;
+			const preview = truncateToVisualLines(text, maxVisualLines, width, paddingX, keep);
 			const lines = preview.visualLines;
-			if (preview.skippedCount > 0) {
+			if (preview.skippedCount > 0 && formatHint) {
 				const hint = truncateToWidth(formatHint(preview.skippedCount), width, "...");
 				this.cachedLines = keep === "start" ? [...lines, hint] : [hint, ...lines];
 			} else {

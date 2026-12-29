@@ -51,6 +51,8 @@ export class ToolExecutionComponent extends Container {
 	private selfLines?: { source: readonly string[]; lines: readonly string[] };
 	private callRendererComponent?: Component;
 	private resultRendererComponent?: Component;
+	private readonly callFallback = new Text("", 0, 0);
+	private readonly resultFallback = new Text("", 0, 0);
 	private readonly rendererState = {};
 	private readonly row = new RendererRow();
 	private imageComponents: (Image | Text)[] = [];
@@ -153,11 +155,12 @@ export class ToolExecutionComponent extends Container {
 		};
 	}
 
-	private createCallFallback(): Component {
-		return new Text(formatToolCallWithArgs(this.toolName, this.args, theme, this.expanded), 0, 0);
+	private updateCallFallback(): Component {
+		this.callFallback.setText(formatToolCallWithArgs(this.toolName, this.args, theme, this.expanded));
+		return this.callFallback;
 	}
 
-	private createResultFallback(content: ToolContent[]): Component | undefined {
+	private updateResultFallback(content: ToolContent[]): Component | undefined {
 		const output = getToolOutput(content, this.showImages);
 		if (!output.text && !output.indicators.length) return undefined;
 
@@ -175,7 +178,8 @@ export class ToolExecutionComponent extends Container {
 		if (remaining > 0) {
 			text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
 		}
-		return new Text(text, 0, 0);
+		this.resultFallback.setText(text);
+		return this.resultFallback;
 	}
 
 	private createResultRegion(component: Component, previous?: Component): MouseRegion {
@@ -413,10 +417,10 @@ export class ToolExecutionComponent extends Container {
 				call = undefined;
 				result = undefined;
 			}
-			renderContainer.addChild(this.createResultRegion(call ?? this.createCallFallback(), previousCall));
+			renderContainer.addChild(this.createResultRegion(call ?? this.updateCallFallback(), previousCall));
 			hasContent = true;
 			if (content) {
-				const component = result ?? this.createResultFallback(content);
+				const component = result ?? this.updateResultFallback(content);
 				if (component) renderContainer.addChild(this.createResultRegion(component, previousResult));
 				if (this.row.warningCount && (this.row.isFallback || (result && !isInline))) {
 					const notice: Component = {
