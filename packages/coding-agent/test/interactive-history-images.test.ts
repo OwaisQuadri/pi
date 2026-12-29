@@ -51,6 +51,7 @@ function renderToolPage(
 	content: (TextContent | ImageContent)[],
 	display: "inline" | "fallback",
 	renderResult?: ToolRenderers["renderResult"],
+	phase: "partial" | "final" = "final",
 ) {
 	initTheme("dark");
 	setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
@@ -66,7 +67,7 @@ function renderToolPage(
 		ui,
 		".",
 	);
-	tool.updateResult({ content, isError: false });
+	tool.updateResult({ content, isError: false }, phase === "partial");
 	const chat = new Container();
 	chat.addChild(
 		new ScrollPage(1, () => {
@@ -257,19 +258,74 @@ function renderPrivatePreview(activeHost: () => Box | VStack, outer?: Container)
 		handleMouse: (event) => activeHost().handleMouse(event),
 	};
 	outer?.addChild(delegate);
-	const { ui, terminal } = renderToolPage([imageFixture().broken], "fallback", () => outer ?? delegate);
+	return renderPreview(outer ?? delegate);
+}
+
+function renderPreview(preview: Component) {
+	const { ui, terminal, screen } = renderToolPage([imageFixture().broken], "fallback", () => preview);
 	const row = ui.getScreenLines().findIndex((line) => line.includes("open preview")) + 1;
 	expect(row).toBeGreaterThan(0);
 	const press = () => terminal.sendInput(`\x1b[<0;2;${row}M`);
 	const drag = () => terminal.sendInput(`\x1b[<32;3;${row}M`);
 	const release = () => terminal.sendInput(`\x1b[<0;2;${row}m`);
-	return { ui, terminal, press, drag, release };
+	return { ui, terminal, screen, press, drag, release };
+}
+
+for (const next of ["drag", "release"] as const) {
+	it(`toolExecution_${next}ImmediatelyAfterCapturedChildRemoval_skipsRemovedChild`, () => {
+		const events: string[] = [];
+		const preview = new Container();
+		const child: Component = {
+			render: () => ["open preview"],
+			invalidate: () => {},
+			handleMouse(event) {
+				events.push(event.type);
+				return { handled: true, capture: event.type === "press" };
+			},
+		};
+		preview.addChild(child);
+		const page = renderPreview(preview);
+		page.press();
+		preview.removeChild(child);
+		page[next]();
+		expect(events).toEqual(["press"]);
+	});
 }
 
 for (const { name, create } of [
 	{ name: "Box", create: () => new Box(0, 0) },
 	{ name: "VStack", create: () => new VStack() },
 ]) {
+	it(`toolExecution_private${name}ChildRemovesItselfOnFirstPress_dropsFocusAndCapture`, () => {
+		const events: string[] = [];
+		const host = create();
+		const child: Component = {
+			render: () => ["open preview"],
+			invalidate: () => {},
+			handleInput: (key) => events.push(key),
+			handleMouse(event) {
+				events.push(event.type);
+				if (event.type === "press") host.removeChild(child);
+				return { handled: true, focus: true, capture: true };
+			},
+		};
+		host.addChild(child);
+		host.addChild(new Text("remaining row", 0, 0));
+		const { ui, terminal, screen, press, drag, release } = renderPrivatePreview(() => host);
+		press();
+		expect(ui.getFocusedComponent()).toBeNull();
+		terminal.sendInput("p");
+		drag();
+		expect(events).toEqual(["press"]);
+		ui.renderNow();
+		expect(screen()).toContain("remaining row");
+		expect(screen()).not.toContain("open preview");
+		terminal.sendInput("q");
+		drag();
+		release();
+		expect(events).toEqual(["press"]);
+	});
+
 	it(`toolExecution_nestedPrivate${name}ReplacedWithIdenticalOutput_dropsFocusAndCapture`, () => {
 		checkPrivateHostReplacement(create, new Container());
 	});
@@ -481,6 +537,43 @@ function searchHistory(terminal: VirtualTerminal, query: string) {
 	onTestFinished(() => setKeybindings(previousKeybindings));
 	terminal.sendInput("\x1b[102;6u");
 	terminal.sendInput(query);
+}
+
+for (const next of ["partial", "final"]) {
+	it(`toolExecution_${next}UpdateRetainsFailedPartialImage_keepsWarningUntilSuccessfulRetry`, () => {
+		const { broken, read } = imageFixture();
+		const content = [broken];
+		const renderResult: ToolRenderers["renderResult"] = (result, { expanded, isPartial }) => {
+			if (!expanded) return new Text(isPartial ? "partial preview" : "final preview", 0, 0);
+			const image = result.content.find((block) => block.type === "image");
+			return new Text(image?.data === PNG ? "loaded preview" : "missing preview", 0, 0);
+		};
+		const { tool, ui, terminal, screen } = renderToolPage(content, "fallback", renderResult, "partial");
+		expect(screen()).toContain("partial preview");
+		expect(read).not.toHaveBeenCalled();
+		tool.setExpanded(true);
+		ui.renderNow();
+		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+		expect(read).toHaveBeenCalledOnce();
+
+		tool.setExpanded(false);
+		read.mockReturnValue(PNG);
+		tool.updateResult({ content, isError: false }, next === "partial");
+		ui.renderNow();
+		expect(screen()).toContain(`${next} preview`);
+		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+		searchHistory(terminal, "unavailable");
+		ui.renderNow();
+		expect(screen()).toContain("1/1");
+		expect(read).toHaveBeenCalledOnce();
+
+		terminal.sendInput("\x1b");
+		tool.setExpanded(true);
+		ui.renderNow();
+		expect(screen()).toContain("loaded preview");
+		expect(screen()).not.toContain("[Image unavailable]");
+		expect(read).toHaveBeenCalledTimes(2);
+	});
 }
 
 function checkTruncatedImages(display: "inline" | "fallback") {

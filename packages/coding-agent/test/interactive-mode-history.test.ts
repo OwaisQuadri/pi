@@ -1383,23 +1383,37 @@ function previewEntries(
 	return entries(assistant(pictureCall), result(pictureCall, text), ...prompts);
 }
 
+function appendConditionalEntry({ session }: ReturnType<typeof historyFixture>, saved: SessionEntry[]) {
+	session.extensionRunner.getEntryRenderer.mockReturnValue(renderConditionalEntry);
+	saved.push({
+		type: "custom",
+		id: "conditional",
+		customType: "note",
+		parentId: saved.at(-1)?.id ?? null,
+		timestamp: new Date(0).toISOString(),
+	});
+}
+
 for (const role of registeredPreviews) {
 	const name = role === "registeredCustom" ? "registered" : role;
-	it(`setToolsExpanded_${name}PreviewLosesSelectedChild_doesNotCopySpacedSuccessor`, async () => {
+	const checkPreviewSelection = async (scenario: "mounted" | "conditional" | "conditionalSibling") => {
 		const fixture = historyFixture();
 		const { mode, ui, terminal, screen, copySelection } = fixture;
 		const preview = new Container();
 		const first = new Text("first", 0, 0);
+		const sibling = new Text("f i r s t", 0, 0);
 		preview.addChild(first);
-		preview.addChild(new Text("f i r s t", 0, 0));
+		preview.addChild(sibling);
 		const saved = previewEntries(fixture, role, "text", (_message, { expanded }) => {
-			if (expanded) preview.removeChild(first);
+			if (expanded) preview.removeChild(scenario === "conditionalSibling" ? sibling : first);
 			return preview;
 		});
+		if (scenario !== "mounted") appendConditionalEntry(fixture, saved);
 		mode.renderSessionEntries(saved);
 		ui.renderNow();
 		ui.scrollToTop();
 		ui.renderNow();
+		expect(screen()).toContain("f i r s t");
 		const lines = screen().split("\n");
 		const row = lines.findIndex((line) => line.includes("first"));
 		expect(row).toBeGreaterThanOrEqual(0);
@@ -1409,11 +1423,25 @@ for (const role of registeredPreviews) {
 		expect(ui.hasActiveSelection()).toBe(true);
 		mode.setToolsExpanded(true);
 		ui.renderNow();
+		if (scenario === "conditionalSibling") {
+			expect(screen()).toContain("first");
+			expect(screen()).not.toContain("f i r s t");
+			expect(await ui.copyActiveSelectionToClipboard()).toBe(true);
+			expect(copySelection).toHaveBeenCalledExactlyOnceWith("first");
+			return;
+		}
 		expect(screen()).not.toContain("first");
 		expect(screen()).toContain("f i r s t");
 		expect(await ui.copyActiveSelectionToClipboard()).toBe(false);
 		expect(copySelection).not.toHaveBeenCalled();
-	});
+	};
+
+	it(`setToolsExpanded_${name}PreviewLosesSelectedChild_doesNotCopySpacedSuccessor`, () =>
+		checkPreviewSelection("mounted"));
+	it(`setToolsExpanded_${name}ConditionalRebuildLosesSelectedChild_doesNotCopySpacedSuccessor`, () =>
+		checkPreviewSelection("conditional"));
+	it(`setToolsExpanded_${name}ConditionalRebuildLosesSibling_copiesSurvivingChild`, () =>
+		checkPreviewSelection("conditionalSibling"));
 }
 
 for (const role of ["user", "assistant", "custom", ...registeredPreviews] as const) {
@@ -1464,16 +1492,7 @@ function selectWrappedQuote(
 		const markdownTheme = theme.getMarkdownTheme();
 		saved = previewEntries(fixture, role, text, () => new Markdown(text, 0, 0, markdownTheme));
 	}
-	if (refresh === "conditional") {
-		session.extensionRunner.getEntryRenderer.mockReturnValue(renderConditionalEntry);
-		saved.push({
-			type: "custom",
-			id: "conditional",
-			customType: "note",
-			parentId: saved.at(-1)!.id,
-			timestamp: new Date(0).toISOString(),
-		});
-	}
+	if (refresh === "conditional") appendConditionalEntry(fixture, saved);
 	session.sessionManager.buildContextEntries.mockReturnValue(saved);
 	terminal.resize(9, terminal.rows);
 	mode.renderSessionEntries(saved);
@@ -2657,10 +2676,24 @@ it("renderSessionEntries_expandedCallFinishesBeforeFirstMount_skipsCollapsedImag
 	checkSearch();
 });
 
-it("renderSessionEntries_pendingToolEvictedBeforeStart_readsResultImageOnlyOnRemount", async () => {
-	const { mode, ui, pages, tools, screen, read, finish } = expandedToolFixture();
+it("renderSessionEntries_pendingToolEvictedBeforeStart_readsResultImageOnlyOnRemount", () =>
+	checkEvictedPendingTool("paged"));
+
+it("rebuildChatFromMessages_shortToolPromotedAndEvictedBeforeStart_readsResultImageOnlyOnRemount", () =>
+	checkEvictedPendingTool("short"));
+
+async function checkEvictedPendingTool(source: "paged" | "short") {
+	const { mode, ui, pages, tools, screen, read, finish, session, pendingTools } = expandedToolFixture();
 	read.mockReturnValue("QUJDRA==");
-	mode.renderSessionEntries(entries(assistant(pictureCall), ...prompts));
+	const saved = entries(assistant(pictureCall), ...prompts);
+	if (source === "short") {
+		mode.renderSessionEntries(saved.slice(0, 1));
+		ui.renderNow();
+		expect(pages()).toHaveLength(0);
+		expect(pendingTools.has(pictureCall.id)).toBe(true);
+		session.sessionManager.buildContextEntries.mockReturnValue(saved);
+		mode.rebuildChatFromMessages();
+	} else mode.renderSessionEntries(saved);
 	ui.renderNow();
 	ui.scrollToTop();
 	ui.renderNow();
@@ -2684,9 +2717,40 @@ it("renderSessionEntries_pendingToolEvictedBeforeStart_readsResultImageOnlyOnRem
 	expect(tools(pages()[0])[0]).not.toBe(visited);
 	expect(screen()).toContain("QUJDRA==");
 	expect(read).toHaveBeenCalledOnce();
+}
+
+it("rebuildChatFromMessages_argsCompleteBeforeStart_keepsCallPreview", async () => {
+	const { mode, ui, emit, getTool, screen, pages, tools } = await resumedHistoryFixture();
+	getTool.mockReturnValue({
+		renderCall: (_args, _theme, { argsComplete }) => new Text(argsComplete ? "call preview" : "partial call", 0, 0),
+	});
+	const message = assistant();
+	await emit({ type: "message_start", message });
+	message.content.push(pictureCall);
+	await emit({
+		type: "message_update",
+		message,
+		assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: message },
+	});
+	ui.renderNow();
+	expect(screen()).toContain("partial call");
+	await emit({ type: "message_end", message });
+	ui.renderNow();
+	expect(screen()).toContain("call preview");
+	mode.rebuildChatFromMessages();
+	ui.renderNow();
+	expect(pages().flatMap(tools)).toHaveLength(1);
+	expect(screen()).toContain("call preview");
+	expect(screen()).not.toContain("partial call");
 });
 
-it("rebuildChatFromMessages_parallelToolStillRunning_keepsCompletedResultUntilPersistence", async () => {
+it("rebuildChatFromMessages_parallelToolStillRunning_keepsCompletedResultUntilPersistence", () =>
+	checkParallelToolResult("copy"));
+
+it("rebuildChatFromMessages_laterEntryReusesToolCallObject_keepsEarlierResult", () =>
+	checkParallelToolResult("shared"));
+
+async function checkParallelToolResult(repeatedCall: "copy" | "shared") {
 	const { mode, ui, session, screen, pendingTools } = historyFixture();
 	const first: ToolCall = { type: "toolCall", id: "a", name: "fast", arguments: {} };
 	const second: ToolCall = { type: "toolCall", id: "b", name: "slow", arguments: {} };
@@ -2718,15 +2782,16 @@ it("rebuildChatFromMessages_parallelToolStillRunning_keepsCompletedResultUntilPe
 	expect(pendingTools.size).toBe(0);
 	await mode.handleEvent({ type: "message_end", message: firstResult });
 	await mode.handleEvent({ type: "message_end", message: secondResult });
+	const repeated = repeatedCall === "shared" ? first : { ...first };
 	session.sessionManager.buildContextEntries.mockReturnValue(
-		entries(...prompts, message, firstResult, secondResult, assistant({ ...first })),
+		entries(...prompts, message, firstResult, secondResult, assistant(repeated)),
 	);
 	mode.rebuildChatFromMessages();
 	ui.renderNow();
 	expect(screen().match(/fast output/g)).toHaveLength(1);
 	expect(screen()).toContain("slow output");
 	expect([...pendingTools.keys()]).toEqual([first.id]);
-});
+}
 
 it("renderSessionEntries_alternatingCacheWarmingNotes_pagesTotalsAndMergesLiveTail", async () => {
 	const { mode, ui, session, chat, pages, screen } = historyFixture();
