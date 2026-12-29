@@ -326,6 +326,50 @@ for (const scenario of ["repeatedColdPrompts", "resetBetweenColdPrompts"]) {
 	});
 }
 
+for (const timing of ["pending", "painted"]) {
+	for (const { move, direction, expected } of [
+		{ move: "Absolute", direction: -1, expected: "prompt 2" },
+		{ move: "Absolute", direction: 1, expected: "prompt 4" },
+		{ move: "End", direction: -1, expected: "prompt 2" },
+		{ move: "End", direction: 1, expected: "middle 4" },
+	] as const) {
+		const jump = direction < 0 ? "Previous" : "Next";
+		it(`pagedDocument_${timing}${move}Then${jump}Prompt_startsAtMeasuredRow`, () => {
+			const groups = Array.from({ length: 5 }, (_, i) => [`page ${i}`, `middle ${i}`, `end ${i}`]);
+			groups[0][0] = "prompt 0";
+			groups[2][0] = "prompt 2";
+			if (direction > 0) {
+				groups[3][0] = "prompt 3";
+				groups[4][0] = "prompt 4";
+			}
+			const { document, created, mounted } = transcript(groups);
+			const view = new ScrollView(document);
+			const top = () => renderLayoutFrame(view, 16, 2, () => {}).lines[0].trimEnd();
+			assert.equal(top(), "prompt 0");
+			assert.deepEqual(created, [0, 1]);
+			if (move === "Absolute") view.scrollTo(10);
+			else view.scrollToEnd();
+			if (timing === "painted") assert.equal(top(), move === "Absolute" ? "middle 3" : "middle 4");
+			view.scrollToMatchingPageRow(direction, /prompt/);
+			assert.equal(top(), expected);
+			if (move === "Absolute") assert.equal(view.scrollTop, direction < 0 ? 6 : 12);
+			assert.ok(mounted.size <= 3);
+		});
+	}
+}
+
+it("pagedDocument_absoluteThen6ColdPrompts_boundsMountsBeforePaint", () => {
+	const { document, mounted, peak } = transcript(Array.from({ length: 12 }, (_, i) => [`prompt ${i}`, "b", "c"]));
+	const view = new ScrollView(document);
+	renderLayoutFrame(view, 16, 2, () => {});
+	view.scrollTo(10);
+	for (let i = 0; i < 6; i++) view.scrollToMatchingPageRow(1, /prompt/);
+	assert.ok(peak() <= 5, `peak before paint: ${peak()}`);
+	assert.ok(mounted.size <= 4);
+	assert.equal(renderLayoutFrame(view, 16, 2, () => {}).lines[0].trimEnd(), "prompt 9");
+	assert.ok(mounted.size <= 3);
+});
+
 it("pagedDocument_promptThenLineBeforeLayout_movesFromThePromptInBothDirections", () => {
 	const { view } = transcript([
 		["first", "before"],
@@ -1291,6 +1335,115 @@ function horizontalPair(gap = 0) {
 	);
 }
 
+async function assertAdjacentColumns(
+	source: "Stack" | "Table",
+	state: "Mounted" | "Evicted",
+	drag: "forward" | "reverse",
+) {
+	const isTable = source === "Table";
+	const width = isTable ? 20 : 9;
+	const row = isTable ? 4 : 1;
+	const height = Math.max(3, row + 1);
+	const original = isTable ? "beta │ X" : "alpha   X";
+	const selected = isTable ? /^beta[ \t\n]*│?[ \t\n]*X$/ : /^alpha[ \t\n]*X$/;
+	const start = isTable ? 9 : 1;
+	const end = start + original.length - 1;
+	const [from, to] = drag === "forward" ? [start, end] : [end, start];
+	const { tui, terminal, view, body, copied } = selectionTranscript(reflowGroups, width);
+	tui.flash = () => {};
+	terminal.resize(width, height);
+	const page = new ScrollPage(height, () =>
+		isTable ? new VStack([createWrappedTwoColumnTable()]) : horizontalPair(),
+	);
+	body.children.unshift(page);
+	const assertOriginal = async () => {
+		assert.equal(highlightedSpans(tui.getScreenLines()[row - 1]).join(""), original);
+		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.equal(copied(), original);
+	};
+	tui.start();
+	try {
+		tui.renderNow();
+		view.scrollToStart();
+		tui.renderNow();
+		terminal.sendInput(`\x1b[<0;${from};${row}M`);
+		terminal.sendInput(`\x1b[<32;${to};${row}M`);
+		terminal.sendInput(`\x1b[<0;${to};${row}m`);
+		tui.renderNow();
+		await assertOriginal();
+		if (state === "Evicted") {
+			view.scrollToEnd();
+			tui.renderNow();
+		}
+		assert.equal(page.isMounted, state === "Mounted");
+		terminal.resize(isTable ? 14 : 21, height);
+		tui.renderNow();
+		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.match(copied(), selected);
+		assert.equal(page.isMounted, state === "Mounted");
+		if (state === "Evicted") {
+			view.scrollToStart();
+			tui.renderNow();
+		}
+		const lines = tui.getScreenLines();
+		const first = highlightedSpans(lines[row - 1]).join("");
+		if (isTable) {
+			assert.equal(stripTerminalSequences(lines[row - 1]), "│ alpha │ XY │");
+			assert.match(first, /X$/);
+			assert.match(highlightedSpans(lines[row]).join("") + first, selected);
+		} else {
+			assert.match(stripTerminalSequences(lines[0]), /^alpha beta +X$/);
+			assert.match(first, selected);
+		}
+		terminal.resize(width, height);
+		tui.renderNow();
+		await assertOriginal();
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+}
+
+for (const source of ["Stack", "Table"] as const) {
+	for (const state of ["Mounted", "Evicted"] as const) {
+		for (const drag of ["forward", "reverse"] as const) {
+			it(`pagedDocument_${drag}${source}DragAcrossColumnsWhile${state}_keepsSelectedPartsOnReflow`, () => {
+				return assertAdjacentColumns(source, state, drag);
+			});
+		}
+	}
+}
+
+it("pagedDocument_middleColumnReplaced_doesNotSelectItsReplacement", async () => {
+	const { tui, terminal, body, copied } = selectionTranscript([]);
+	const left = new Text("A", 0, 0);
+	const right = new Text("C", 0, 0);
+	const stack = new HStack();
+	const setColumns = (middle: Text) => {
+		stack.clear();
+		for (const child of [left, middle, right]) stack.addChild(child, { basis: 1 });
+	};
+	setColumns(new Text("B", 0, 0));
+	body.addChild(new ScrollPage(1, () => stack));
+	tui.start();
+	try {
+		tui.renderNow();
+		terminal.sendInput("\x1b[<0;1;1M");
+		terminal.sendInput("\x1b[<0;3;1m");
+		tui.renderNow();
+		assert.equal(highlightedSpans(tui.getScreenLines()[0]).join(""), "ABC");
+		setColumns(new Text("D", 0, 0));
+		tui.renderNow();
+		const line = tui.getScreenLines()[0];
+		assert.equal(stripTerminalSequences(line).trimEnd(), "ADC");
+		const selected = highlightedSpans(line).join("");
+		assert.ok(selected === "" || selected === "AC");
+		assert.equal(await tui.copyActiveSelectionToClipboard(), selected !== "");
+		assert.equal(copied(), selected);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
 const narrowedSelections = {
 	stack: { row: 1, start: 1, end: 10, width: 9, line: "alpha   X", create: horizontalPair },
 	table: {
@@ -1614,9 +1767,12 @@ for (const scenario of ["emptyOrdinarySource", "emptyPage", "removedMountedPageC
 	});
 }
 
+function highlightedSpans(line: string) {
+	return Array.from(line.matchAll(/\x1b\[7m(.*?)\x1b\[27m/g), (match) => stripTerminalSequences(match[1]));
+}
+
 function assertHighlight(line: string, expected: string) {
-	const spans = Array.from(line.matchAll(/\x1b\[7m(.*?)\x1b\[27m/g), (match) => stripTerminalSequences(match[1]));
-	assert.deepEqual(spans, [expected]);
+	assert.deepEqual(highlightedSpans(line), [expected]);
 }
 
 function selectFirstRow(terminal: VirtualTerminal, tui: TuiAltScreen) {
@@ -2011,6 +2167,40 @@ it("pagedDocument_forcedRedraw_remapsTheSelectedPageThroughPendingHeightChanges"
 	await assertSelectionAfterAppend((tui) => tui.requestRender(true));
 });
 
+for (const edge of ["top", "bottom"]) {
+	it(`pagedDocument_${edge}EdgeDragResizedBeforeFirstTick_keepsRightChildUntilScroll`, async (t) => {
+		t.mock.timers.enable({ apis: ["setInterval"] });
+		const { tui, terminal, view, body, copied } = selectionTranscript([["next line", "after"]], 9);
+		tui.flash = () => {};
+		const row = edge === "top" ? 1 : 3;
+		body.children.unshift(new ScrollPage(2, horizontalPair));
+		if (edge === "bottom") body.children.unshift(new Text("one\ntwo", 0, 0));
+		tui.start();
+		try {
+			tui.renderNow();
+			view.scrollToStart();
+			tui.renderNow();
+			assert.equal(stripTerminalSequences(tui.getScreenLines()[row - 1]), "alpha   X");
+			terminal.sendInput(`\x1b[<0;8;${row}M`);
+			terminal.sendInput(`\x1b[<32;9;${row}M`);
+			t.mock.timers.tick(49);
+			terminal.resize(21, 3);
+			tui.renderNow();
+			assert.equal(view.scrollTop, 0);
+			assertHighlight(tui.getScreenLines()[row - 1], "X");
+			assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+			assert.equal(copied(), "X");
+			t.mock.timers.tick(1);
+			tui.renderNow();
+			assert.equal(view.scrollTop, edge === "top" ? 0 : 1);
+			assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+			assert.equal(copied(), edge === "top" ? "X" : "X\nnext line");
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+}
+
 it("pagedDocument_edgeDrag_extendsToTheNewlyDisplayedRowExactlyOnce", async (t) => {
 	t.mock.timers.enable({ apis: ["setInterval"] });
 	const { tui, terminal, view, copied } = selectionTranscript();
@@ -2274,8 +2464,11 @@ for (const scenario of ["evictedControlInOrdinaryView", "evictedControlInOverlay
 	});
 }
 
+type PrivateHost = Box | VStack | HStack;
+type PrivateOutput = "direct" | "copied" | "restyled";
+
 function assertNestedInput(
-	view: "ordinary" | "paged" | "private",
+	view: "ordinary" | "paged" | { host: PrivateHost; output: PrivateOutput },
 	handler: "unset" | "getter" | "disabledGetter" | "method",
 	scenario: "none" | "keepChild" | "removeChild" | "pageDown" | "release" = "none",
 	capture: "child" | "neither" = "child",
@@ -2315,9 +2508,9 @@ function assertNestedInput(
 		method: DelegatingParent,
 	}[handler];
 	const parent = new Parent();
-	const box = view === "private" ? new Box(0, 0) : undefined;
-	if (box) parent.addChild(privateBoxDelegate(() => box));
-	const inputHost = box ?? parent;
+	const delegate = view === "ordinary" || view === "paged" ? undefined : view;
+	if (delegate) parent.addChild(privateDelegate(() => delegate.host, delegate.output));
+	const inputHost = delegate?.host ?? parent;
 	inputHost.addChild(input);
 	if (scenario === "removeChild") parent.addChild(new Text("sibling", 0, 0));
 	if (isPageDown) parent.addChild(new Text("one\ntwo\nthree\nfour", 0, 0));
@@ -2333,9 +2526,9 @@ function assertNestedInput(
 		}
 		terminal.sendInput("\x1b[<0;3;1M");
 		terminal.sendInput("\x1b[<0;3;1m");
-		if (box && scenario === "removeChild") {
+		if (delegate && scenario === "removeChild") {
 			assert.equal(tui.getFocusedComponent(), parent);
-			box.removeChild(input);
+			inputHost.removeChild(input);
 		} else if (scenario === "keepChild" || scenario === "removeChild") {
 			assert.ok(tui.getFocusedComponent());
 			terminal.sendInput("\x1b[102;6u");
@@ -2362,7 +2555,7 @@ function assertNestedInput(
 		}
 		assert.equal(input.getValue(), handler === "unset" || handler === "disabledGetter" ? "a" : "A");
 		assert.equal(reads, handler === "getter" || handler === "disabledGetter" ? 1 : 0);
-		if (view === "private") assert.equal(tui.getFocusedComponent(), input);
+		if (delegate) assert.equal(tui.getFocusedComponent(), input);
 		if (handler !== "disabledGetter") assert.equal(tui.getFocusedComponent(), handler === "unset" ? input : parent);
 	} finally {
 		tui.stop({ preserveScreen: true });
@@ -2437,30 +2630,26 @@ class StyledWrapper extends Container {
 	}
 }
 
-function privateBoxDelegate(activeBox: () => Box) {
+function privateDelegate(activeHost: () => PrivateHost, output: PrivateOutput) {
 	return {
-		render: (width: number) => activeBox().render(width),
-		invalidate: () => activeBox().invalidate(),
-		handleMouse: (event: TuiMouseEvent) => activeBox().handleMouse(event),
+		render(width: number) {
+			const lines = activeHost().render(width);
+			if (output === "copied") return lines.slice();
+			if (output === "restyled") return lines.map((line) => `\x1b[31m${line}\x1b[39m`);
+			return lines;
+		},
+		invalidate: () => activeHost().invalidate(),
+		handleMouse: (event: TuiMouseEvent) => activeHost().handleMouse(event),
 	};
 }
 
-it("pagedDocument_disabledGetterAbovePrivateDelegate_deliversKeyToNestedInput", () => {
-	assertNestedInput("private", "disabledGetter");
-});
-
-it("pagedDocument_privateInputRemovedBeforeParentFallback_rejectsKey", () => {
-	assertNestedInput("private", "disabledGetter", "removeChild");
-});
-
-it("pagedDocument_disabledPrivateDelegateGetter_deliversKeysToSurvivingInput", () => {
+function assertDisabledDelegateGetter(host: PrivateHost) {
 	const { tui, terminal, body } = selectionTranscript([]);
 	const input = new Input();
-	const box = new Box(0, 0);
-	box.addChild(input);
+	host.addChild(input);
 	let reads = 0;
 	const delegate = {
-		...privateBoxDelegate(() => box),
+		...privateDelegate(() => host, "direct"),
 		get handleInput() {
 			reads++;
 			return undefined;
@@ -2481,7 +2670,7 @@ it("pagedDocument_disabledPrivateDelegateGetter_deliversKeysToSurvivingInput", (
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
-});
+}
 
 function assertHiddenControl(
 	host:
@@ -2493,14 +2682,17 @@ function assertHiddenControl(
 		| "implicit"
 		| "private"
 		| "privateChild"
-		| "switchedBox",
+		| "switchedHost",
+	createHost: () => PrivateHost = () => new Box(0, 0),
+	output: PrivateOutput = "direct",
 ) {
 	const { tui, terminal, body } = selectionTranscript([]);
 	const events: string[] = [];
-	const isPrivate = host === "private" || host === "privateChild" || host === "switchedBox";
+	const isPrivate = host === "private" || host === "privateChild" || host === "switchedHost";
 	let isVisible = true;
+	const controlLines = ["control"];
 	const control = {
-		render: () => (isVisible || host === "stack" || isPrivate ? ["control"] : []),
+		render: () => (isVisible || host === "stack" || isPrivate ? controlLines : []),
 		invalidate() {},
 		handleInput: (key: string) => events.push(key),
 		handleMouse(event: TuiMouseEvent) {
@@ -2509,11 +2701,11 @@ function assertHiddenControl(
 		},
 	};
 	const end = new Text("end", 0, 0);
-	const box = new Box(0, 0);
-	box.addChild(control);
-	if (host === "privateChild") box.addChild(end);
-	let activeBox = box;
-	const delegate = privateBoxDelegate(() => activeBox);
+	const firstHost = createHost();
+	firstHost.addChild(control);
+	if (host === "privateChild") firstHost.addChild(end);
+	let activeHost = firstHost;
+	const delegate = privateDelegate(() => activeHost, output);
 	const page = new ScrollPage(2, () => {
 		if (host === "stack") return new VStack([{ component: control, visible: () => isVisible }, end]);
 		const content = host === "styled" ? new StyledWrapper() : new Container();
@@ -2533,12 +2725,13 @@ function assertHiddenControl(
 		assert.equal(tui.getFocusedComponent(), control);
 		isVisible = false;
 		if (host === "private") page.mount().removeChild(delegate);
-		if (host === "privateChild") box.removeChild(control);
+		if (host === "privateChild") firstHost.removeChild(control);
 		let visibleControl = control;
-		if (host === "switchedBox") {
+		if (host === "switchedHost") {
 			visibleControl = { ...control };
-			activeBox = new Box(0, 0);
-			activeBox.addChild(visibleControl);
+			activeHost = createHost();
+			activeHost.addChild(visibleControl);
+			if (output === "copied") activeHost.render(terminal.columns);
 		}
 		if (isOrdinary) body.children.splice(0, 1, control, end);
 		if (host === "implicit") {
@@ -2547,7 +2740,7 @@ function assertHiddenControl(
 			tui.addChild(end);
 		}
 		tui.renderNow();
-		assert.match(tui.getScreenLines()[0], host === "switchedBox" ? /control/ : /end/);
+		assert.match(tui.getScreenLines()[0], host === "switchedHost" ? /control/ : /end/);
 		assert.equal(page.isMounted, !isOrdinary);
 		terminal.sendInput("b");
 		terminal.sendInput("\x1b[<32;2;2M");
@@ -2556,7 +2749,7 @@ function assertHiddenControl(
 		assert.deepEqual(events, ["press", "a"]);
 		isVisible = true;
 		if (host === "private") page.mount().children.unshift(delegate);
-		if (host === "privateChild") box.children.unshift(control);
+		if (host === "privateChild") firstHost.children.unshift(control);
 		tui.renderNow();
 		terminal.sendInput("\x1b[<0;1;1M");
 		tui.renderNow();
@@ -2590,9 +2783,30 @@ it("pagedDocument_childRemovedFromVisiblePrivateHost_rejectsKeysAndCapturedMouse
 	assertHiddenControl("privateChild");
 });
 
-it("pagedDocument_privateBoxReplacedWithIdenticalOutput_dropsFocusAndCapture", () => {
-	assertHiddenControl("switchedBox");
-});
+for (const { name, create } of [
+	{ name: "Box", create: () => new Box(0, 0) },
+	{ name: "VStack", create: () => new VStack() },
+	{ name: "HStack", create: () => new HStack() },
+]) {
+	it(`pagedDocument_private${name}InputRemovedBeforeParentFallback_rejectsKey`, () => {
+		assertNestedInput({ host: create(), output: "direct" }, "disabledGetter", "removeChild");
+	});
+
+	it(`pagedDocument_disabledPrivate${name}DelegateGetter_deliversKeysToSurvivingInput`, () => {
+		assertDisabledDelegateGetter(create());
+	});
+
+	for (const output of ["direct", "copied", "restyled"] as const) {
+		const scenario = output === "direct" ? `private${name}` : `${output}Private${name}`;
+		it(`pagedDocument_${scenario}BelowDisabledGetter_deliversKeyToNestedInput`, () => {
+			assertNestedInput({ host: create(), output }, "disabledGetter");
+		});
+
+		it(`pagedDocument_${scenario}ReplacedWithIdenticalOutput_dropsFocusAndCapture`, () => {
+			assertHiddenControl("switchedHost", create, output);
+		});
+	}
+}
 
 it("pagedDocument_controlBecomesZeroHeightOrdinaryRow_rejectsKeysAndCapturedMouseUntilVisibleAgain", () => {
 	assertHiddenControl("ordinary");
