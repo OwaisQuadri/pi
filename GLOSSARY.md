@@ -17,3 +17,25 @@ _Avoid_: Image placeholder
 **Committed length**:
 The number of bytes in a **Snapshot** up to the end of the last complete entry. It excludes any part of an incomplete entry.
 _Avoid_: File size
+
+### History positions
+
+**Page**:
+A group of history items that Pi displays as a unit.
+_Avoid_: Screenful
+
+**Mount**:
+The lifetime of a **Page**’s contents, from creation to release. Reusing the same container after release starts a new mount.
+
+**Position marker**:
+A reference to an item and a place within it. The marker follows the item when it moves between a **Page** and ordinary content. A stable key identifies the item across a rebuild.
+_Avoid_: Row number
+
+**Selection boundary**:
+A **Position marker** for one end of a text selection. It tracks a character and its terminal cells or a gap between items. Pi uses the same boundaries to highlight and copy text.
+
+**Generated separator**:
+A rule or border that Pi draws to show layout, such as the vertical line between table cells. The same character typed in a cell is text, not a separator.
+
+**Following**:
+The preference to keep new output in view as it arrives, distinct from a single move to the end.

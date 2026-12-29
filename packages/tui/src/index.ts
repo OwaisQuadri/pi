@@ -52,6 +52,7 @@ export { Input } from "./components/input.ts";
 export { Loader, type LoaderIndicatorOptions } from "./components/loader.ts";
 export { type DefaultTextStyle, Markdown, type MarkdownOptions, type MarkdownTheme } from "./components/markdown.ts";
 export { MouseRegion, type MouseRegionHandler } from "./components/mouse-region.ts";
+export { PagedDocument, ScrollPage } from "./components/paged-document.ts";
 export {
 	ScrollView,
 	type ScrollViewOptions,

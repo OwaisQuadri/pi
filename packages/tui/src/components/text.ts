@@ -1,4 +1,4 @@
-import type { Component } from "../tui.ts";
+import { type Component, LITERAL_TEXT } from "../tui.ts";
 import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 
 /**
@@ -20,6 +20,10 @@ export class Text implements Component {
 		this.paddingX = paddingX;
 		this.paddingY = paddingY;
 		this.customBgFn = customBgFn;
+	}
+
+	get [LITERAL_TEXT](): boolean {
+		return this.render === Text.prototype.render;
 	}
 
 	setText(text: string): void {

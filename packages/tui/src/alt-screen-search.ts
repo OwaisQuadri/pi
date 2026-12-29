@@ -31,7 +31,7 @@ export interface AltScreenSearchMatch {
 
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 
-function buildSearchCorpus(lines: readonly string[]): SearchCorpus {
+function buildSearchCorpus(lines: Iterable<string>): SearchCorpus {
 	const chunks: string[] = [];
 	const spans: SearchSourceSpan[] = [];
 	let textLength = 0;
@@ -44,8 +44,10 @@ function buildSearchCorpus(lines: readonly string[]): SearchCorpus {
 		pendingSeparator = false;
 	};
 
-	for (let row = 0; row < lines.length; row++) {
-		const line = stripTerminalSequences(lines[row] ?? "");
+	let row = -1;
+	for (const source of lines) {
+		row++;
+		const line = stripTerminalSequences(source);
 		let column = 0;
 
 		// Rendered transcripts are overwhelmingly ASCII. Index complete non-space
@@ -155,9 +157,43 @@ export interface AltScreenSearchResult {
 /** Cache the searchable corpus and matches while rendered transcript lines remain unchanged. */
 export class AltScreenSearchIndex {
 	private sourceLines: string[] | undefined;
-	private corpus: SearchCorpus | undefined;
+	private corpus: SearchCorpus = { text: "", spans: [] };
 	private normalizedQuery: string | undefined;
 	private matches: AltScreenSearchMatch[] = [];
+	private document?: Component;
+	private revision = -1;
+	private readonly indexedRows = new WeakMap<Component, string[]>();
+
+	pageRows(page: Component, lines: readonly string[]): readonly string[] {
+		const rows = lines.map(stripTerminalSequences);
+		this.indexedRows.set(page, rows);
+		return rows;
+	}
+
+	pageChanged(page: Component, lines: readonly string[]): boolean {
+		const rows = this.indexedRows.get(page);
+		if (!rows) return false;
+		return rows.length !== lines.length || lines.some((line, i) => stripTerminalSequences(line) !== rows[i]);
+	}
+
+	indexPages(document: Component, revision: number, rows: Iterable<string>): void {
+		if (this.document === document && this.revision === revision) return;
+		this.document = document;
+		this.revision = revision;
+		this.sourceLines = undefined;
+		this.normalizedQuery = undefined;
+		this.corpus = buildSearchCorpus(rows);
+	}
+
+	searchPages(query: string): AltScreenSearchResult {
+		const normalizedQuery = normalizeQuery(query);
+		const changed = normalizedQuery !== this.normalizedQuery;
+		if (changed) {
+			this.normalizedQuery = normalizedQuery;
+			this.matches = findSearchCorpusMatches(this.corpus, normalizedQuery);
+		}
+		return { matches: this.matches, changed };
+	}
 
 	search(lines: readonly string[], query: string): AltScreenSearchResult {
 		let sourceChanged = this.sourceLines?.length !== lines.length;
@@ -168,18 +204,14 @@ export class AltScreenSearchIndex {
 				break;
 			}
 		}
-		if (sourceChanged || !this.corpus) {
+		if (sourceChanged) {
+			this.document = undefined;
 			this.sourceLines = Array.from(lines);
 			this.corpus = buildSearchCorpus(lines);
+			this.normalizedQuery = undefined;
 		}
 
-		const normalizedQuery = normalizeQuery(query);
-		const changed = sourceChanged || normalizedQuery !== this.normalizedQuery;
-		if (changed) {
-			this.normalizedQuery = normalizedQuery;
-			this.matches = findSearchCorpusMatches(this.corpus, normalizedQuery);
-		}
-		return { matches: this.matches, changed };
+		return this.searchPages(query);
 	}
 }
 

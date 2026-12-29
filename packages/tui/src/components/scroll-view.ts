@@ -1,5 +1,6 @@
 import { LAYOUT_NODE, type ScrollLayoutNode } from "../layout-node.ts";
 import { type ChildLines, type ChildLinesAnchor, type Component, Container, getRenderedChildLines } from "../tui.ts";
+import { PagedDocument } from "./paged-document.ts";
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
 
@@ -137,7 +138,12 @@ export class ScrollView extends Container {
 		this.requestRenderCallback?.();
 	}
 
+	private cancelPendingScroll(): void {
+		if (this.child instanceof PagedDocument) this.child.cancelJump();
+	}
+
 	scrollTo(scrollTop: number, options: ScrollViewScrollToOptions = {}): void {
+		this.cancelPendingScroll();
 		const requested = Number.isFinite(scrollTop) ? Math.trunc(scrollTop) : this.currentScrollTop;
 		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
 		const next = Math.max(0, Math.min(maxScrollTop, requested));
@@ -164,12 +170,16 @@ export class ScrollView extends Container {
 		if (requested === 0) return 0;
 		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
 		const start = this.followingEnd ? maxScrollTop : this.currentScrollTop;
-		const next = Math.max(0, Math.min(maxScrollTop, start + requested));
-		const moved = next - start;
+		const movement =
+			this.child instanceof PagedDocument
+				? this.child.scrollBy(start, this.currentViewportHeight, requested)
+				: undefined;
+		const next = movement?.top ?? Math.max(0, Math.min(maxScrollTop, start + requested));
+		const moved = movement?.moved ?? next - start;
 		const wasFollowingEnd = this.followingEnd;
 		if (moved !== 0) this.resizeAnchor = undefined;
 		this.currentScrollTop = next;
-		this.followingEnd = this.followEnd && next === maxScrollTop;
+		this.followingEnd = this.followEnd && (movement?.atEnd ?? next === maxScrollTop);
 		this.followSuppressedAtEnd = false;
 		if (moved !== 0) this.markScrollbarActivity();
 		if (moved !== 0 || this.followingEnd !== wasFollowingEnd) this.requestRenderCallback?.();
@@ -177,6 +187,7 @@ export class ScrollView extends Container {
 	}
 
 	scrollToStart(): void {
+		this.cancelPendingScroll();
 		const changed =
 			this.currentScrollTop !== 0 ||
 			this.followingEnd !== (this.followEnd && this.contentHeight <= this.currentViewportHeight);
@@ -192,8 +203,12 @@ export class ScrollView extends Container {
 
 	scrollToEnd(): void {
 		const next = Math.max(0, this.contentHeight - this.currentViewportHeight);
-		const changed = this.currentScrollTop !== next || this.followingEnd !== this.followEnd;
-		this.currentScrollTop = next;
+		const moved =
+			this.child instanceof PagedDocument
+				? this.child.jumpToEnd(this.currentScrollTop, next)
+				: this.currentScrollTop !== next;
+		const changed = moved || this.followingEnd !== this.followEnd;
+		if (moved) this.currentScrollTop = next;
 		this.followingEnd = this.followEnd;
 		this.followSuppressedAtEnd = false;
 		if (changed) {
@@ -201,6 +216,37 @@ export class ScrollView extends Container {
 			this.markScrollbarActivity();
 			this.requestRenderCallback?.();
 		}
+	}
+
+	scrollToMatchingPageRow(direction: -1 | 1, pattern: RegExp): void {
+		if (
+			!(this.child instanceof PagedDocument) ||
+			!this.child.findRow(this.currentScrollTop, this.currentViewportHeight, direction, pattern)
+		) {
+			return;
+		}
+		this.followingEnd = false;
+		this.followSuppressedAtEnd = false;
+		this.markScrollbarActivity();
+		this.requestRenderCallback?.();
+	}
+
+	layoutPages(width: number, viewport: number, isReusable: boolean) {
+		if (!(this.child instanceof PagedDocument)) return undefined;
+		const result = this.child.layout(
+			width,
+			viewport,
+			this.currentScrollTop,
+			this.followingEnd,
+			isReusable,
+			this.contentLines,
+			this.resizeAnchor,
+		);
+		if (!result) return undefined;
+		this.currentScrollTop = result.top;
+		if (result.top + viewport < result.height) this.followingEnd = false;
+		if (result.isResized && !this.followingEnd) this.followSuppressedAtEnd = true;
+		return { document: this.child, height: result.height };
 	}
 
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void {
@@ -211,14 +257,21 @@ export class ScrollView extends Container {
 		// Read from the child rather than passed in, so wrappers of updateLayout() cannot drop it. The child lines describe
 		// the rows just laid out only when they have the same height: a wrapper around the child's render() that adds or
 		// removes rows makes them unusable, one that only restyles rows keeps them.
-		const rendered = getRenderedChildLines(this.child);
+		const rendered =
+			this.child instanceof PagedDocument ? this.child.renderedChildren : getRenderedChildLines(this.child);
 		const content = rendered?.height === this.contentHeight ? rendered : undefined;
+		const restored = content && this.child instanceof PagedDocument ? this.child.takeOrdinaryPosition() : undefined;
 		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
 		let anchor: ChildLinesAnchor | undefined;
 		if (this.followingEnd) {
 			this.currentScrollTop = maxScrollTop;
 		} else {
 			let scrollTop = this.currentScrollTop;
+			if (restored === "end") scrollTop = maxScrollTop;
+			else if (restored) {
+				scrollTop = restored.row;
+				anchor = restored.anchor;
+			}
 			// A new width rewraps the content, so the old row index points at other content (#13255): keep the text
 			// that was at the top in view instead.
 			if (content && previousContent && content.width !== previousContent.width) {
