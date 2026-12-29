@@ -227,6 +227,13 @@ export interface PageMarker extends Position {
 		| { kind: "removed" };
 }
 
+export interface SelectionColumnRows {
+	start: number;
+	end: number;
+	lineAt(row: number): string;
+	anchorAt(row: number, cell: ChildLinesCell): PageMarker | undefined;
+}
+
 export function selectionColumnBreak(marker: PageMarker, side: "before" | "after") {
 	const { place } = marker.anchor;
 	if (place.kind === "text" || place.kind === "blank") return undefined;
@@ -310,6 +317,34 @@ export function selectionSourceColumns(start: PageMarker, end: PageMarker, rowOf
 	return bounds;
 }
 
+function stackRows(output: ChildLines, row: number, start = 0): { start: number; end: number } | undefined {
+	for (const entry of output.entries) {
+		const height = entry.kind === "nested" ? entry.childLines.height : entry.lines.length;
+		if (row < start + height) {
+			if (entry.kind === "columns") return { start, end: start + height - 1 };
+			if (entry.kind === "nested") return stackRows(entry.childLines, row, start);
+			return undefined;
+		}
+		start += height;
+	}
+	return undefined;
+}
+
+function columnRows(output: ChildLines, marker: PageMarker) {
+	const { place } = marker.anchor;
+	if (place.kind === "text" || place.kind === "blank") return undefined;
+	if (place.resolved.column) return stackRows(output, marker.row);
+	if (!place.tableCell) return undefined;
+	const rows = marker.leaf.deref()?.[SELECTION_ROWS];
+	const { row, lines } = place.resolved;
+	const height = lines.deref()?.length ?? 0;
+	let first = row;
+	let last = row;
+	while (first > 0 && rows?.get(first - 1)?.generatedSeparatorColumns) first--;
+	while (last + 1 < height && rows?.get(last + 1)?.generatedSeparatorColumns) last++;
+	return { start: marker.row - row + first, end: marker.row - row + last };
+}
+
 function keyedSlot(source: ScrollPage, key: string, index: number): number {
 	if (index < source.children.length && source.getItemKey?.(index) === key) return index;
 	return source.children.findIndex((_, i) => source.getItemKey?.(i) === key);
@@ -334,7 +369,7 @@ export class PagedDocument extends Container {
 	private readonly owner = new WeakRef(this);
 	private readonly mounted = new Map<ScrollPage, number>();
 	private painted?: WeakSet<ScrollPage>;
-	private jump?: (PageMarker & { atEnd?: boolean; pattern?: RegExp }) | "end";
+	private jump?: (PageMarker & { atEnd?: boolean; prompt?: { pattern: RegExp; pageHeight: number } }) | "end";
 	readonly selectionMarkers = new Set<PageMarker>();
 	private readonly replaced = new Set<ScrollPage>();
 
@@ -622,8 +657,11 @@ export class PagedDocument extends Container {
 		const page = this.pages[index];
 		const read = (output: ChildLines) => {
 			const row = this.localRow(marker, index, output, child);
-			const pattern = this.jump === marker ? this.jump.pattern : undefined;
-			if (row !== undefined && pattern && output.joinLines()[row].search(pattern) < 0) return undefined;
+			const prompt = this.jump === marker ? this.jump.prompt : undefined;
+			if (row !== undefined && prompt) {
+				if (output.joinLines()[row].search(prompt.pattern) < 0) return undefined;
+				prompt.pageHeight = output.height;
+			}
 			return row;
 		};
 		if (page && this.isConfirmedEmpty(page)) return undefined;
@@ -954,16 +992,10 @@ export class PagedDocument extends Container {
 			if (index > 0) this.evict(index - 1);
 			index++;
 		}
-		let end = index;
-		let available = this.load(end) - row;
-		while (available < viewport && end < last) available += this.load(++end);
-		if (available < viewport) {
-			row = index === last ? this.pages[index].height - viewport : row - (viewport - available);
-			while (row < 0 && index > 0) row += this.load(--index);
-		}
 		position.index = index;
-		position.row = Math.max(0, row);
-		let before = index;
+		position.row = row;
+		const { end, available } = this.fitViewport(position, viewport, this.load(index), (i) => this.load(i));
+		let before = position.index;
 		let after = end;
 		while (before > 0) {
 			if (this.load(--before)) break;
@@ -976,6 +1008,21 @@ export class PagedDocument extends Container {
 		}
 		this.evictOutside(before, after);
 		return available <= viewport && (after === end || this.pages[after].height === 0);
+	}
+
+	private fitViewport(position: Position, viewport: number, pageHeight: number, heightAt: (index: number) => number) {
+		const last = this.pages.length - 1;
+		let { index, row } = position;
+		let end = index;
+		let available = pageHeight - row;
+		while (available < viewport && end < last) available += heightAt(++end);
+		if (available < viewport) {
+			row = index === last ? pageHeight - viewport : row - (viewport - available);
+			while (row < 0 && index > 0) row += heightAt(--index);
+			position.index = index;
+			position.row = Math.max(0, row);
+		}
+		return { end, available };
 	}
 
 	lineAt(row: number): string | undefined {
@@ -1015,19 +1062,27 @@ export class PagedDocument extends Container {
 	findRow(top: number, viewport: number, direction: -1 | 1, pattern: RegExp): boolean {
 		const from = this.startPosition(top, viewport);
 		if (!from) return false;
-		if (this.jump === "end" || (!this.jump && top !== this.lastTop)) this.fillViewport(from, viewport);
+		if (this.jump === "end" || (!this.jump && top !== this.lastTop)) {
+			this.fillViewport(from, viewport);
+		} else if (this.jump?.prompt) {
+			this.fitViewport(from, viewport, this.jump.prompt.pageHeight, (index) =>
+				this.withOutput(index, (output) => output.height),
+			);
+		}
 		for (let index = from.index; index >= 0 && index < this.pages.length; index += direction) {
 			const target = this.withOutput(index, (output) => {
 				const lines = output.joinLines();
 				const start = index === from.index ? from.row + direction : direction < 0 ? lines.length - 1 : 0;
 				for (let row = start; row >= 0 && row < lines.length; row += direction) {
-					if (lines[row].search(pattern) >= 0) return this.markerAt(index, row, output);
+					if (lines[row].search(pattern) < 0) continue;
+					const marker = this.markerAt(index, row, output);
+					return marker && { ...marker, prompt: { pattern, pageHeight: output.height } };
 				}
 				return undefined;
 			});
 			if (!target) continue;
 			this.topMarker ??= this.anchorRow(this.lastTop);
-			this.jump = { ...target, pattern };
+			this.jump = target;
 			return true;
 		}
 		return false;
@@ -1045,10 +1100,39 @@ export class PagedDocument extends Container {
 		}
 	}
 
+	selectionColumnRows(marker: PageMarker) {
+		const output = this.pages[marker.index]?.output ?? this.fullOutput;
+		return output && columnRows(output, marker);
+	}
+
+	readSelectionColumns<T>(marker: PageMarker, read: (rows: SelectionColumnRows) => T): T | undefined {
+		const { index, anchor } = marker;
+		const { place } = anchor;
+		if (place.kind === "text" || place.kind === "blank" || (!place.tableCell && !place.resolved.column)) {
+			return undefined;
+		}
+		const capture = (output: ChildLines) => {
+			const rows = columnRows(output, marker);
+			if (!rows) return undefined;
+			return read({
+				...rows,
+				lineAt: (row) => output.joinLines()[row],
+				anchorAt: (row, cell) => this.markerAt(index, row, output, cell),
+			});
+		};
+		const output = this.pages[index]?.output ?? this.fullOutput;
+		if (output) return capture(output);
+		return this.withOutput(index, (cold) => {
+			if (this.localRow(marker, index, cold) === undefined) return undefined;
+			return capture(cold);
+		});
+	}
+
 	visitRows(
 		start: number | PageMarker,
 		end: number | PageMarker,
 		visit: (line: string, row: number, isStart: boolean, isEnd: boolean) => void,
+		skipColumns?: { start: boolean; end: boolean },
 	): boolean {
 		if (!this.pages.length) return false;
 		const from = typeof start === "number" ? this.position(start) : this.resolve(start, "highlight");
@@ -1065,7 +1149,19 @@ export class PagedDocument extends Container {
 				if (index === to.index)
 					last = isCold && typeof end !== "number" ? this.localRow(end, index, output) : to.row;
 				if (first === undefined || last === undefined) return false;
-				for (let row = first; row <= last && row < lines.length; row++) {
+				let begin = first;
+				let limit = last;
+				if (skipColumns?.start && index === from.index && typeof start !== "number") {
+					const rows = columnRows(output, start);
+					if (!rows) return false;
+					begin = rows.end + 1;
+				}
+				if (skipColumns?.end && index === to.index && typeof end !== "number") {
+					const rows = columnRows(output, end);
+					if (!rows) return false;
+					limit = rows.start - 1;
+				}
+				for (let row = begin; row <= limit && row < lines.length; row++) {
 					const isStart = index === from.index && row === first;
 					const isEnd = index === to.index && row === last;
 					visit(lines[row], isStart || isEnd ? this.pages[index].top + row : -1, isStart, isEnd);
