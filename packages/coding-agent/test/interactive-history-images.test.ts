@@ -428,23 +428,25 @@ function expectOneImageIndicator({
 		tool.updateResult({ content, isError: false });
 		row = tool;
 	}
-	if (phase !== "immediate" && phase !== "inputGetter") expect(read).not.toHaveBeenCalled();
+	if (phase !== "immediate") expect(read).not.toHaveBeenCalled();
 	if (phase === "invalidate") {
 		expect(row.render(80).join("\n")).toContain("waiting");
 		expect(read).not.toHaveBeenCalled();
 		row.invalidate();
 	}
 	let lines: readonly string[];
-	if (phase === "press" || phase === "click" || phase === "input" || phase === "childGetter") {
+	const isKeyboard = phase === "input" || phase === "inputGetter" || phase === "childGetter";
+	if (phase === "press" || phase === "click" || isKeyboard) {
 		ui.addChild(row);
 		ui.start();
 		onTestFinished(() => ui.stop({ preserveScreen: true }));
 		ui.renderNow();
 		const y = ui.getScreenLines().findIndex((line) => line.includes("waiting")) + 1;
 		expect(y).toBeGreaterThan(0);
+		expect(read).not.toHaveBeenCalled();
 		terminal.sendInput(`\x1b[<0;2;${y}M`);
 		terminal.sendInput(`\x1b[<0;2;${y}m`);
-		if (phase === "input") {
+		if (isKeyboard) {
 			expect(read).not.toHaveBeenCalled();
 			terminal.sendInput("p");
 		}
@@ -463,11 +465,17 @@ function expectOneImageIndicator({
 	expect(() => JSON.stringify(content)).toThrow(error);
 }
 
-it("toolExecution_inputGetterReadsUnavailableImage_recoversWithoutInput", () =>
+it("toolExecution_inputGetterReadsUnavailableImage_recoversOnKey", () =>
 	expectOneImageIndicator({ kind: "toolExecution", phase: "inputGetter" }));
 
-it("toolExecution_childGetterReadsUnavailableImage_recoversOnFocus", () =>
+it("toolExecution_childGetterReadsUnavailableImage_recoversOnKey", () =>
 	expectOneImageIndicator({ kind: "toolExecution", phase: "childGetter" }));
+
+it("customMessage_inputGetterReadsUnavailableImage_recoversOnKey", () =>
+	expectOneImageIndicator({ kind: "customMessage", phase: "inputGetter" }));
+
+it("customMessage_childGetterReadsUnavailableImage_recoversOnKey", () =>
+	expectOneImageIndicator({ kind: "customMessage", phase: "childGetter" }));
 
 for (const kind of ["customMessage", "toolExecution"] as const) {
 	for (const phase of ["immediate", "render", "invalidate"] as const) {
