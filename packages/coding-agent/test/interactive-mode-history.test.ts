@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import {
+	Box,
 	type Component,
 	Container,
 	encodeKitty,
@@ -31,8 +32,10 @@ import { createShellRenderers } from "../src/core/tools/renderers/bash.ts";
 import { grepRenderers } from "../src/core/tools/renderers/grep.ts";
 import { readRenderers } from "../src/core/tools/renderers/read.ts";
 import { writeRenderers } from "../src/core/tools/renderers/write.ts";
+import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { TreeSelectorComponent } from "../src/modes/interactive/components/tree-selector.ts";
+import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
 import { createInteractiveTuiReference, InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import * as theme from "../src/modes/interactive/theme/theme.ts";
 import * as syntaxHighlight from "../src/utils/syntax-highlight.ts";
@@ -314,7 +317,7 @@ function imagePreview(open: PreviewAction) {
 	return { preview, message, content, image, error, read };
 }
 
-type PreviewKind = "customMessage" | "expandedCustomMessage" | "toolExecution";
+type PreviewKind = "customMessage" | "expandedCustomMessage" | "removedRenderer" | "toolExecution";
 
 function imagePreviewFixture(kind: PreviewKind, open: PreviewAction, secondImage?: ImageContent) {
 	const { mode, session, getTool, terminal, ui, screen, click, pages } = historyFixture();
@@ -337,12 +340,15 @@ function imagePreviewFixture(kind: PreviewKind, open: PreviewAction, secondImage
 	ui.scrollToTop();
 	ui.renderNow();
 	expect(read).not.toHaveBeenCalled();
-	return { mode, click, terminal, ui, screen, pages, image, read, error };
+	return { mode, session, click, terminal, ui, screen, pages, image, read, error };
 }
 
 it("customMessage_clickImageReadFails_findsWarningAfterEviction", () => checkPreviewFailure("customMessage", "click"));
 
 it("customMessage_inputImageReadFails_findsWarningAfterRebuild", () => checkPreviewFailure("customMessage", "input"));
+
+it("customMessage_failedPreviewRendererRemoved_findsWarningInDefaultDisplay", () =>
+	checkPreviewFailure("removedRenderer", "click"));
 
 it("customMessage_failedPreviewCollapsedAndEvicted_findsWarningInDefaultDisplay", () =>
 	checkPreviewFailure("expandedCustomMessage", "click"));
@@ -377,21 +383,53 @@ function checkPreviewFailure(kind: PreviewKind, interaction: "click" | "input") 
 		ui.scrollToBottom();
 		ui.renderNow();
 		expect(pages()[0].isMounted).toBe(false);
-		if (interaction === "input") {
+		if (kind === "removedRenderer") fixture.session.extensionRunner.getMessageRenderer.mockReturnValue(undefined);
+		if (interaction === "input" || kind === "removedRenderer") {
 			mode.rebuildChatFromMessages();
 			ui.renderNow();
 		}
 		searchHistory(terminal, "unavailable");
 		ui.renderNow();
 		expect(screen()).toContain("1/1");
-		if (kind === "expandedCustomMessage") expect(screen()).toContain("[pictures]");
+		if (kind !== "customMessage") expect(screen()).toContain("[pictures]");
 		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
 		expect(read).toHaveBeenCalledOnce();
 	}
 	expect(() => image.data).toThrow(error);
 }
 
-it("toolExecution_searchFindsColdPreview_readsKeyboardImageOnlyOnKey", () => {
+it("customMessage_expandedBeforeColdSearch_skipsCollapsedImageRead", () => {
+	const { mode, ui, terminal, session, pages, screen } = historyFixture();
+	const { content, read } = brokenImageFixture();
+	session.extensionRunner.getMessageRenderer.mockReturnValue(({ content }, { expanded }) => {
+		if (expanded) return new Text("expanded detail", 0, 0);
+		const image = typeof content === "string" ? undefined : content.find((block) => block.type === "image");
+		assert.isDefined(image);
+		return new Text(image.data, 0, 0);
+	});
+	mode.renderSessionEntries(
+		entries({ role: "custom", customType: "pictures", display: true, content, timestamp: 0 }, ...prompts),
+	);
+	ui.renderNow();
+	mode.setToolsExpanded(true);
+	ui.renderNow();
+	expect(pages()[0].isMounted).toBe(false);
+	terminal.sendInput("\x1b[102;6u");
+	terminal.sendInput("expanded detail");
+	ui.renderNow();
+	expect(screen()).toContain("1/1");
+	terminal.sendInput("\x1b");
+	ui.renderNow();
+	expect(screen()).toContain("expanded detail");
+	expect(screen()).not.toContain("[Image unavailable]");
+	expect(read).not.toHaveBeenCalled();
+});
+
+it("toolExecution_searchFindsColdPreview_readsKeyboardImageOnlyOnKey", () => checkKeyboardImage("direct"));
+
+it("toolExecution_forwardingHostGetter_readsKeyboardImageOnlyOnKey", () => checkKeyboardImage("forwarded"));
+
+function checkKeyboardImage(route: "direct" | "forwarded") {
 	const { mode, ui, getTool, click, screen, terminal } = historyFixture();
 	const { content, read } = brokenImageFixture();
 	read.mockReturnValue("QUJDRA==");
@@ -401,10 +439,16 @@ it("toolExecution_searchFindsColdPreview_readsKeyboardImageOnlyOnKey", () => {
 		renderResult({ content }) {
 			const image = content.find((block) => block.type === "image");
 			assert.isDefined(image);
-			return {
+			const box = new Box(0, 0);
+			box.addChild({
 				render: () => ["open preview"],
 				invalidate: () => {},
-				handleMouse: () => ({ focus: true }),
+				handleMouse: (event) => ({ handled: true, focus: event.type === "press" }),
+			});
+			return {
+				render: (width) => box.render(width),
+				invalidate: () => box.invalidate(),
+				handleMouse: (event) => (route === "forwarded" ? box.handleMouse(event) : { focus: true }),
 				get handleInput() {
 					const data = image.data;
 					return (key: string) => input(key, data);
@@ -425,14 +469,56 @@ it("toolExecution_searchFindsColdPreview_readsKeyboardImageOnlyOnKey", () => {
 	terminal.sendInput("p");
 	expect(input).toHaveBeenCalledExactlyOnceWith("p", "QUJDRA==");
 	expect(read).toHaveBeenCalledOnce();
-});
+}
+
+it("toolExecution_mouseOnlyHost_sendsKeyToChild", () => checkForwardingHost("absent"));
+
+it("toolExecution_unsetHostInput_sendsKeyToChild", () => checkForwardingHost("unset"));
+
+it("toolExecution_disabledHostGetter_fallsBackOnlyWhileChildRemains", () => checkForwardingHost("getter"));
+
+it("toolExecution_delegatingHost_forwardsKeyOnce", () => checkForwardingHost("delegate"));
+
+function checkForwardingHost(handler: "absent" | "unset" | "getter" | "delegate") {
+	const { mode, ui, getTool, click, terminal } = historyFixture();
+	const input = vi.fn<(key: string) => void>();
+	const delegate = vi.fn((key: string) => input(key));
+	const read = vi.fn(() => undefined);
+	const box = new Box(0, 0);
+	const child: Component = {
+		render: () => ["open preview"],
+		invalidate: () => {},
+		handleMouse: (event) => ({ handled: true, focus: event.type === "press" }),
+		handleInput: input,
+	};
+	box.addChild(child);
+	const host: Component = box;
+	if (handler === "unset") host.handleInput = undefined;
+	if (handler === "getter") Object.defineProperty(host, "handleInput", { get: read });
+	if (handler === "delegate") host.handleInput = delegate;
+	getTool.mockReturnValue({ renderShell: "self", renderResult: () => host });
+	mode.renderSessionEntries(entries(...prompts, assistant(pictureCall), result(pictureCall)));
+	ui.renderNow();
+	click("open preview");
+	expect(read).not.toHaveBeenCalled();
+	terminal.sendInput("p");
+	expect(input).toHaveBeenCalledExactlyOnceWith("p");
+	if (handler === "delegate") expect(delegate).toHaveBeenCalledExactlyOnceWith("p");
+	if (handler === "getter") {
+		expect(read).toHaveBeenCalledOnce();
+		box.removeChild(child);
+		terminal.sendInput("q");
+		expect(input).toHaveBeenCalledOnce();
+	}
+}
 
 it("rebuildChatFromMessages_failedLivePreview_keepsOnlyItsWarningUntilRetry", async () => {
 	const fixture = await resumedHistoryFixture();
 	const { mode, ui, getTool, record, session, click, screen, terminal } = fixture;
-	const { preview, content, read } = imagePreview((picture, event) => {
+	const { preview, content, image, read } = imagePreview((picture, event) => {
 		if (event === "click") void picture.data;
 	});
+	content.push(image);
 	getTool.mockReturnValue({ renderShell: "self", renderResult: preview });
 	session.settingsManager.setShowImages(false);
 	await record(assistant(pictureCall));
@@ -518,22 +604,39 @@ it("customMessage_previewRemovedDuringPress_rejectsKeysAndCapturedMouse", () => 
 
 it("toolExecution_previewRemovedDuringPress_rejectsKeysAndCapturedMouse", () => checkSelfRemoval("toolExecution"));
 
-function checkSelfRemoval(kind: "customMessage" | "toolExecution") {
+it("customMessage_previewRemovedOnKey_rejectsNextKeyBeforePaint", () => checkKeyRemoval("customMessage", "key"));
+
+it("toolExecution_previewRemovedOnKey_rejectsNextKeyBeforePaint", () => checkKeyRemoval("toolExecution", "key"));
+
+it("customMessage_previewRemovedOnKey_rejectsCapturedDragBeforePaint", () => checkKeyRemoval("customMessage", "drag"));
+
+it("toolExecution_previewRemovedOnKey_rejectsCapturedDragBeforePaint", () => checkKeyRemoval("toolExecution", "drag"));
+
+it("customMessage_siblingRemovedOnKey_keepsFocusAndCapture", () => checkSurvivingPreview("customMessage"));
+
+it("toolExecution_siblingRemovedOnKey_keepsFocusAndCapture", () => checkSurvivingPreview("toolExecution"));
+
+function pressStackPreview(kind: "customMessage" | "toolExecution", removal: "press" | "key" | "sibling") {
 	const { mode, ui, terminal, screen, pages, getTool, session } = historyFixture();
 	const events: string[] = [];
 	const stack = new VStack();
+	const sibling = new Text("remaining row", 0, 0);
 	const control: Component = {
 		render: () => ["remove me"],
 		invalidate: () => {},
-		handleInput: (key) => events.push(key),
+		handleInput(key) {
+			events.push(key);
+			if (key === "k" && removal === "key") stack.removeChild(control);
+			if (key === "k" && removal === "sibling") stack.removeChild(sibling);
+		},
 		handleMouse(event) {
 			events.push(event.type);
-			if (event.type === "press") stack.removeChild(control);
-			return { focus: true, capture: true };
+			if (event.type === "press" && removal === "press") stack.removeChild(control);
+			return { focus: true, capture: true, render: false };
 		},
 	};
 	stack.addChild(control);
-	stack.addChild(new Text("remaining row", 0, 0));
+	stack.addChild(sibling);
 	if (kind === "customMessage") {
 		session.extensionRunner.getMessageRenderer.mockReturnValue(() => stack);
 		mode.renderSessionEntries(
@@ -548,6 +651,47 @@ function checkSelfRemoval(kind: "customMessage" | "toolExecution") {
 	const row = ui.getScreenLines().findIndex((line) => line.includes("remove me")) + 1;
 	expect(row).toBeGreaterThan(0);
 	terminal.sendInput(`\x1b[<0;2;${row}M`);
+	return { ui, terminal, screen, pages, events, row };
+}
+
+function checkKeyRemoval(kind: "customMessage" | "toolExecution", next: "key" | "drag") {
+	const { ui, terminal, screen, events, row } = pressStackPreview(kind, "key");
+	expect(ui.getFocusedComponent()).not.toBeNull();
+	terminal.sendInput("k");
+	if (next === "key") {
+		terminal.sendInput("p");
+		expect(ui.getFocusedComponent()).toBeNull();
+	}
+	terminal.sendInput(`\x1b[<32;4;${row}M`);
+	terminal.sendInput(`\x1b[<0;4;${row}m`);
+	expect(events).toEqual(["press", "k"]);
+	ui.renderNow();
+	expect(ui.getFocusedComponent()).toBeNull();
+	expect(screen()).toContain("remaining row");
+	expect(screen()).not.toContain("remove me");
+}
+
+function checkSurvivingPreview(kind: "customMessage" | "toolExecution") {
+	const { ui, terminal, screen, events, row } = pressStackPreview(kind, "sibling");
+	const focus = ui.getFocusedComponent();
+	expect(focus).not.toBeNull();
+	terminal.sendInput("k");
+	terminal.sendInput("p");
+	terminal.sendInput(`\x1b[<32;4;${row}M`);
+	terminal.sendInput(`\x1b[<0;4;${row}m`);
+	expect(events).toEqual(["press", "k", "p", "drag", "release"]);
+	ui.renderNow();
+	expect(ui.getFocusedComponent()).toBe(focus);
+	expect(screen()).toContain("remove me");
+	expect(screen()).not.toContain("remaining row");
+}
+
+function checkSelfRemoval(kind: "customMessage" | "toolExecution") {
+	const { ui, terminal, screen, pages, events, row } = pressStackPreview(kind, "press");
+	terminal.sendInput("k");
+	terminal.sendInput(`\x1b[<32;4;${row}M`);
+	expect(events).toEqual(["press"]);
+	expect(ui.getFocusedComponent()).toBeNull();
 	ui.renderNow();
 	expect(pages().at(-1)?.isMounted).toBe(true);
 	expect(screen()).toContain("remaining row");
@@ -569,6 +713,7 @@ function startPreviewDrag(ui: TuiAltScreen, terminal: VirtualTerminal) {
 	terminal.sendInput(`\x1b[<32;3;${row}M`);
 	return {
 		focus,
+		row,
 		finish() {
 			terminal.sendInput("q");
 			terminal.sendInput(`\x1b[<32;4;${row}M`);
@@ -1096,6 +1241,59 @@ function navigateToInteriorPrompt(initial = prompts) {
 	return { mode, session, screen, row, pages: fixture.pages };
 }
 
+for (const role of ["user", "assistant"] as const) {
+	it(`setOutputPad_${role}QuoteUnpadded_keepsSelectionUntilRemoved`, async () => {
+		const { mode, ui, pages, screen, copySelection } = selectWrappedQuote(role);
+		const message = pages()[0].children[0];
+		assert(message instanceof UserMessageComponent || message instanceof AssistantMessageComponent);
+		expect(screen()).toMatch(/^ │ fghij/m);
+		mode.outputPad = 0;
+		message.setOutputPad(mode.outputPad);
+		ui.renderNow();
+		expect(screen()).toMatch(/^│ fghij/m);
+		expect(await ui.copyActiveSelectionToClipboard()).toBe(true);
+		expect(copySelection).toHaveBeenCalledExactlyOnceWith("fghij");
+		message.clear();
+		ui.renderNow();
+		expect(await ui.copyActiveSelectionToClipboard()).toBe(false);
+		expect(copySelection).toHaveBeenCalledOnce();
+	});
+
+	it(`renderSessionEntries_${role}QuoteWidenedAndEvicted_copiesSelectedWord`, async () => {
+		const { ui, terminal, pages, screen, copySelection } = selectWrappedQuote(role);
+		terminal.resize(40, terminal.rows);
+		ui.renderNow();
+		expect(screen()).toContain("│ abcde fghij");
+		expect(ui.hasActiveSelection()).toBe(true);
+		ui.scrollToBottom();
+		ui.renderNow();
+		expect(pages()[0].isMounted).toBe(false);
+		expect(await ui.copyActiveSelectionToClipboard()).toBe(true);
+		expect(copySelection).toHaveBeenCalledExactlyOnceWith("fghij");
+	});
+}
+
+function selectWrappedQuote(role: "user" | "assistant") {
+	const fixture = historyFixture();
+	const { mode, ui, terminal, screen } = fixture;
+	const text = "> abcde fghij";
+	const message = role === "user" ? { ...prompts[0], content: text } : assistant({ type: "text", text });
+	terminal.resize(9, terminal.rows);
+	mode.renderSessionEntries(entries(message, ...prompts));
+	ui.renderNow();
+	ui.scrollToTop();
+	ui.renderNow();
+	const lines = screen().split("\n");
+	const row = lines.findIndex((line) => line.includes("│ fghij"));
+	expect(row).toBeGreaterThan(0);
+	expect(lines[row - 1]).toContain("│ abcde");
+	const column = lines[row].indexOf("fghij") + 1;
+	terminal.sendInput(`\x1b[<0;${column};${row + 1}M`);
+	terminal.sendInput(`\x1b[<0;${column + 4};${row + 1}m`);
+	expect(ui.hasActiveSelection()).toBe(true);
+	return fixture;
+}
+
 it("rebuildChatFromMessages_duplicateColdPrompts_keepsTheSelectedEntryUntilRemoved", async () => {
 	const { mode, ui, terminal, transcript, session, pages, screen, copySelection } = historyFixture();
 	const repeated = { ...prompts[0], content: "same prompt" };
@@ -1597,7 +1795,7 @@ it("handleEvent_unchangedCustomCopy_keepsOpenDetail", () => checkDelayedProgress
 
 it("handleEvent_customCopyWithEditedLastValue_refreshesStatus", () => checkDelayedProgress(1024, "copyEditLast"));
 
-it("handleEvent_largeList_keepsDetailWithoutImageRead", { skip: process.platform === "win32" }, async () => {
+function sessionImageFixture() {
 	const data = "A".repeat(100_000);
 	const [entry] = entries({ role: "user", content: [{ type: "image", mimeType: "image/png", data }], timestamp: 0 });
 	const saved = new SessionImages().store(entry, data.length);
@@ -1608,7 +1806,65 @@ it("handleEvent_largeList_keepsDetailWithoutImageRead", { skip: process.platform
 	assert.isDefined(descriptor);
 	const reader = sessionImageReader(image, descriptor);
 	assert(reader?.kind === "snapshot");
-	const read = vi.spyOn(reader, "read");
+	return { image, read: vi.spyOn(reader, "read") };
+}
+
+it("handleEvent_copiedCustomContent_keepsWarningAfterRebuild", { skip: process.platform === "win32" }, async () => {
+	const { image, read } = sessionImageFixture();
+	read.mockImplementationOnce(() => {
+		throw new Error("snapshot read failed");
+	});
+	const open = vi.fn<(length: number) => void>();
+	const { preview, message } = imagePreview((picture, event) => {
+		if (event === "click") open(picture.data.length);
+	});
+	const original = [image];
+	message.content = original;
+	const { mode, session, emit, ui, terminal, screen, click } = await liveHistoryFixture({
+		extensionFactories: [
+			(pi) => {
+				pi.registerMessageRenderer(message.customType, preview);
+				pi.on("message_end", ({ message }) => {
+					if (message.role === "custom") return { message: { ...message, content: message.content.slice() } };
+				});
+			},
+		],
+	});
+	session.settingsManager.setShowImages(false);
+	await emit({ type: "message_start", message });
+	ui.renderNow();
+	const row = ui.getScreenLines().findIndex((line) => line.includes("open preview")) + 1;
+	expect(row).toBeGreaterThan(0);
+	terminal.sendInput(`\x1b[<0;2;${row}M`);
+	await emit({ type: "message_end", message });
+	ui.renderNow();
+	const recorded = session.sessionManager.getLeafEntry();
+	assert(recorded?.type === "custom_message");
+	expect(recorded.content === original).toBe(false);
+	expect(read).not.toHaveBeenCalled();
+	terminal.sendInput(`\x1b[<0;2;${row}m`);
+	ui.renderNow();
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+	expect(open).not.toHaveBeenCalled();
+	mode.rebuildChatFromMessages();
+	ui.renderNow();
+	expect(screen()).toContain("open preview");
+	terminal.sendInput("\x1b[102;6u");
+	terminal.sendInput("unavailable");
+	ui.renderNow();
+	expect(screen()).toContain("1/1");
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+	expect(read).toHaveBeenCalledOnce();
+	click("open preview");
+	ui.renderNow();
+	expect(read).toHaveBeenCalledTimes(2);
+	expect(open).toHaveBeenCalledExactlyOnceWith(100_000);
+	expect(screen()).not.toContain("[Image unavailable]");
+	expect(screen()).toContain("No matches");
+});
+
+it("handleEvent_largeList_keepsDetailWithoutImageRead", { skip: process.platform === "win32" }, async () => {
+	const { image, read } = sessionImageFixture();
 	await checkDelayedProgress(16_384, "unchanged", [image]);
 	expect(read).not.toHaveBeenCalled();
 });
@@ -2030,6 +2286,73 @@ it("rebuildChatFromMessages_linkSetting_refreshesStreamingAndFinalMarkdown", asy
 	expect(screen()).toContain("Guide (https://example.com/guide) complete");
 });
 
+function expandedToolFixture() {
+	const fixture = historyFixture();
+	const { mode, ui, terminal, screen, getTool } = fixture;
+	const { content, read } = brokenImageFixture();
+	getTool.mockImplementation((name) => {
+		if (name !== pictureCall.name) return;
+		return {
+			renderShell: "self",
+			renderResult({ content }, { expanded }) {
+				if (expanded) return new Text("expanded detail", 0, 0);
+				const image = content.find((block) => block.type === "image");
+				assert.isDefined(image);
+				return new Text(image.data, 0, 0);
+			},
+		};
+	});
+	const tool = { toolCallId: pictureCall.id, toolName: pictureCall.name };
+	const finish = () =>
+		mode.handleEvent({
+			type: "tool_execution_end",
+			...tool,
+			isError: false,
+			result: { content, details: undefined },
+		});
+	function checkSearch() {
+		terminal.sendInput("\x1b[102;6u");
+		terminal.sendInput("expanded detail");
+		ui.renderNow();
+		expect(screen()).toContain("1/1");
+		terminal.sendInput("\x1b");
+		ui.renderNow();
+		expect(screen()).toContain("expanded detail");
+		expect(screen()).not.toContain("[Image unavailable]");
+		expect(read).not.toHaveBeenCalled();
+	}
+	return { ...fixture, finish, checkSearch };
+}
+
+it("rebuildChatFromMessages_expandedParallelResult_skipsCollapsedImageRead", async () => {
+	const { mode, ui, session, screen, finish, checkSearch } = expandedToolFixture();
+	const slow: ToolCall = { type: "toolCall", id: "slow", name: "slow", arguments: {} };
+	mode.renderSessionEntries(entries(...prompts));
+	session.sessionManager.buildContextEntries.mockReturnValue(entries(...prompts, assistant(pictureCall, slow)));
+	mode.setToolsExpanded(true);
+	for (const call of [pictureCall, slow]) {
+		await mode.handleEvent({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: {} });
+	}
+	await finish();
+	ui.renderNow();
+	expect(screen()).toContain("expanded detail");
+	mode.rebuildChatFromMessages();
+	ui.renderNow();
+	checkSearch();
+});
+
+it("renderSessionEntries_expandedCallFinishesBeforeFirstMount_skipsCollapsedImageRead", async () => {
+	const { mode, ui, pages, getTool, finish, checkSearch } = expandedToolFixture();
+	mode.renderSessionEntries(entries(assistant(pictureCall), ...prompts));
+	ui.renderNow();
+	mode.setToolsExpanded(true);
+	await finish();
+	ui.renderNow();
+	expect(pages()[0].isMounted).toBe(false);
+	expect(getTool).not.toHaveBeenCalled();
+	checkSearch();
+});
+
 it("rebuildChatFromMessages_parallelToolStillRunning_keepsCompletedResultUntilPersistence", async () => {
 	const { mode, ui, session, screen, pendingTools } = historyFixture();
 	const first: ToolCall = { type: "toolCall", id: "a", name: "fast", arguments: {} };
@@ -2352,7 +2675,11 @@ it("setToolsExpanded_conditionalRebuild_keepsActivePreviewInputUntilEviction", a
 	const active = tools(pages()[0])[0];
 	const drag = startPreviewDrag(ui, terminal);
 	expect(events).toEqual(["input", "drag"]);
+	events.length = 0;
 	mode.setToolsExpanded(true);
+	terminal.sendInput("k");
+	terminal.sendInput(`\x1b[<32;5;${drag.row}M`);
+	expect(events).toEqual(["input", "drag"]);
 	ui.renderNow();
 	expect(screen()).toContain("conditional");
 	expect(tools(pages()[0])[0]).toBe(active);
@@ -2373,6 +2700,95 @@ it("setToolsExpanded_conditionalRebuild_keepsActivePreviewInputUntilEviction", a
 	expect(ui.getFocusedComponent()).not.toBe(interrupted.focus);
 	interrupted.finish();
 	expect(events).toEqual([]);
+});
+
+it("rebuildChatFromMessages_shortToolPromoted_rejectsNewClickUntilRepaint", () => checkToolPromotion("short"));
+
+it("rebuildChatFromMessages_tailToolPromoted_rejectsNewClickUntilRepaint", () => checkToolPromotion("tail"));
+
+async function checkToolPromotion(source: "short" | "tail") {
+	const { mode, ui, terminal, getTool, chat, pages, tools, session, click } = historyFixture();
+	const events: string[] = [];
+	const preview: Component = {
+		render: () => ["open preview"],
+		invalidate: () => {},
+		handleInput: (key) => events.push(key),
+		handleMouse(event) {
+			events.push(event.type);
+			return event.type === "press" ? { focus: true, capture: true } : { handled: true };
+		},
+	};
+	getTool.mockReturnValue({ renderShell: "self", renderCall: () => preview });
+	const initial = source === "short" ? [prompts[0]] : prompts;
+	mode.renderSessionEntries(entries(...initial));
+	expect(pages().length > 0).toBe(source === "tail");
+	await mode.handleEvent({
+		type: "tool_execution_start",
+		toolCallId: pictureCall.id,
+		toolName: pictureCall.name,
+		args: pictureCall.arguments,
+	});
+	ui.renderNow();
+	const active = chat.children.at(-1);
+	assert.instanceOf(active, ToolExecutionComponent);
+	const drag = startPreviewDrag(ui, terminal);
+	const saved = entries(...initial, prompts[1], assistant(pictureCall), prompts[2]);
+	session.sessionManager.buildContextEntries.mockReturnValue(saved);
+	mode.rebuildChatFromMessages();
+	const destination = pages().at(-1);
+	assert.isDefined(destination);
+	expect(destination.isMounted).toBe(false);
+	drag.finish();
+	expect(events).toEqual(["press", "p", "drag", "q", "drag", "release"]);
+	events.length = 0;
+	click("open preview");
+	expect(events).toEqual([]);
+	ui.renderNow();
+	expect(tools(destination)[0]).toBe(active);
+	expect(ui.getScreenLines()[drag.row - 1]).not.toContain("open preview");
+	expect(ui.getFocusedComponent()).toBe(drag.focus);
+	click("open preview");
+	expect(events).toEqual(["press", "release", "click"]);
+}
+
+it("setToolsExpanded_freshPressBeforeConditionalRepaint_skipsStalePage", async () => {
+	const { mode, ui, session, getTool, pages, tools, click } = historyFixture();
+	const events: string[] = [];
+	const preview: Component = {
+		render: () => ["open preview"],
+		invalidate: () => {},
+		handleMouse(event) {
+			events.push(event.type);
+			return event.type === "release" ? undefined : { handled: true };
+		},
+	};
+	getTool.mockReturnValue({ renderShell: "self", renderCall: () => preview });
+	session.extensionRunner.getEntryRenderer.mockReturnValue(renderConditionalEntry);
+	const manager = SessionManager.inMemory();
+	manager.appendMessage(assistant(pictureCall));
+	manager.appendCustomEntry("note");
+	for (const prompt of prompts) manager.appendMessage(prompt);
+	mode.renderSessionEntries(manager.buildContextEntries());
+	await mode.handleEvent({
+		type: "tool_execution_start",
+		toolCallId: pictureCall.id,
+		toolName: pictureCall.name,
+		args: pictureCall.arguments,
+	});
+	ui.renderNow();
+	ui.scrollToTop();
+	ui.renderNow();
+	const stale = pages()[0];
+	const active = tools(stale)[0];
+	mode.setToolsExpanded(true);
+	expect(pages()[0]).not.toBe(stale);
+	expect(pages()[0].isMounted).toBe(false);
+	click("open preview");
+	expect(events).toEqual([]);
+	ui.renderNow();
+	expect(tools(pages()[0])[0]).toBe(active);
+	click("open preview");
+	expect(events).toEqual(["press", "release", "click"]);
 });
 
 it("setToolsExpanded_conditionalEntry_keepsSessionOutputAndWarning", async () => {
