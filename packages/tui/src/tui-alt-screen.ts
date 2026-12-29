@@ -7,6 +7,7 @@ import {
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
 import {
 	containsInputTarget,
+	containsPendingTarget,
 	isPageTarget,
 	PagedDocument,
 	type PageMarker,
@@ -126,6 +127,15 @@ interface SelectionSpan extends SelectionRange {
 }
 
 type SelectionGranularity = "character" | "word" | "line";
+
+function isAtMissingDivider({ pageMarker }: SelectionPoint): boolean {
+	const place = pageMarker?.anchor.place;
+	return place?.kind === "prefix" && place.resolved.isMissing === true;
+}
+
+function isBoundary(point: SelectionPoint): boolean {
+	return point.boundary === true || isAtMissingDivider(point);
+}
 
 interface ClickTarget extends SelectionPoint {
 	timestamp: number;
@@ -891,18 +901,26 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (root === this && !this.layoutRoot && this.currentLayout) {
 			const regions = getRenderedChildLines(this)?.regions(0);
 			if (regions) {
-				return regions.some(
-					({ component, height }) =>
-						height > 0 && containsInputTarget(component, target, height) && this.children.includes(component),
+				return (
+					regions.some(
+						({ component, height }) =>
+							height > 0 && containsInputTarget(component, target, height) && this.children.includes(component),
+					) || containsPendingTarget(this, target)
 				);
 			}
 		}
-		if (root !== this.layoutRoot || !this.currentLayout) return containsInputTarget(root, target, height);
+		if (root !== this.layoutRoot || !this.currentLayout) {
+			return containsInputTarget(root, target, height) || containsPendingTarget(root, target);
+		}
 		const visit = (box: LayoutBox): boolean => {
-			if (!box.clip.width || !box.clip.height) return false;
-			if (box.component === target) return true;
+			const isVisible = box.clip.width > 0 && box.clip.height > 0;
+			if (isVisible && box.component === target) return true;
 			if (box.component instanceof Stack || box.scrollView) return box.children.some(visit);
-			return containsInputTarget(box.component, target, box.parent?.scrollView ? box.rect.height : box.clip.height);
+			const height = box.parent?.scrollView ? box.rect.height : box.clip.height;
+			return (
+				(isVisible && containsInputTarget(box.component, target, height)) ||
+				(box.rect.width > 0 && containsPendingTarget(box.component, target))
+			);
 		};
 		return visit(this.currentLayout.root);
 	}
@@ -1554,7 +1572,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				: anchor.row - focus.row;
 		const columns =
 			(anchor.pageMarker?.col ?? anchor.col) - (focus.pageMarker?.col ?? focus.col) ||
-			Number(focus.boundary === true) - Number(anchor.boundary === true);
+			Number(isBoundary(focus)) - Number(isBoundary(anchor));
 		if (rows === 0 && columns === 0) return undefined;
 		return rows < 0 || (rows === 0 && columns < 0)
 			? { start: this.selectionAnchor, end: this.selectionFocus }
@@ -1716,14 +1734,15 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		if (isEnd) {
 			const col = origin + (last.pageMarker?.col ?? last.col);
-			end = last.boundary
+			end = isBoundary(last)
 				? Math.min(col, lineWidth)
 				: (getGraphemeCellRange(line, col)?.end ?? Math.min(col + 1, lineWidth));
-		} else if (source && end > start) {
+		}
+		if (end > start && (isEnd ? isAtMissingDivider(last) : source)) {
 			end = start + visibleWidth(stripTerminalSequences(sliceByColumn(line, start, end - start, true)).trimEnd());
 		}
 		start = Math.max(minColumn, start);
-		if (rowOffset === 0 && gapBefore && start - gapBefore.width >= clipStart) {
+		if (rowOffset === 0 && gapBefore && !isAtMissingDivider(first) && start - gapBefore.width >= clipStart) {
 			const from = start - gapBefore.width;
 			const gap = stripTerminalSequences(sliceByColumn(line, from, gapBefore.width, true));
 			if (visibleWidth(gap) === gapBefore.width) {
@@ -1756,10 +1775,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const parts: string[] = [];
 		for (const span of spans) {
 			const { start, end } = span;
-			let offset = span.skipColumns?.start ? 1 : 0;
-			const append = (line: string, row: number, _isStart?: boolean, isEnd = row === end.row) => {
-				if (parts.length && (offset || !span.gapBefore || span.gapBefore.newLine)) parts.push("\n");
-				const columns = this.getSelectionColumns(line, span, offset++, isEnd);
+			const append = (line: string, rowOffset: number, isEnd: boolean) => {
+				const columns = this.getSelectionColumns(line, span, rowOffset, isEnd);
+				const isMissing = (rowOffset === 0 && isAtMissingDivider(start)) || (isEnd && isAtMissingDivider(end));
+				if (isMissing && columns.end <= columns.start) return;
+				if (parts.length && (rowOffset || !span.gapBefore || span.gapBefore.newLine)) parts.push("\n");
 				const selected = sliceByColumn(line, columns.start, columns.end - columns.start, true);
 				parts.push(stripTerminalSequences(selected).trimEnd());
 			};
@@ -1770,7 +1790,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			} else {
 				const source = box?.scrollContentLines ?? this.previousScreen;
 				const { first, last } = this.getSelectionRows(span);
-				for (let row = first; row <= last; row++) append(source[row] ?? "", row);
+				for (let row = first; row <= last; row++) append(source[row] ?? "", row - start.row, row === end.row);
 			}
 		}
 		const text = parts.join("");

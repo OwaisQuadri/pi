@@ -232,7 +232,7 @@ export class ScrollView extends Container {
 		) {
 			return;
 		}
-		this.followingEnd = false;
+		this.followingEnd = this.followEnd && this.child.isPromptAtEnd(this.currentViewportHeight);
 		this.followSuppressedAtEnd = false;
 		this.markScrollbarActivity();
 		this.requestRenderCallback?.();

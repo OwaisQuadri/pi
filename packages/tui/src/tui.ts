@@ -132,7 +132,7 @@ export function forwardMouseResult(
 	if (kind === "getter") {
 		focusFallback = {
 			host: new WeakRef(component),
-			childHost: childHost && !getRenderedHost(component) ? new WeakRef(childHost) : undefined,
+			childHost: childHost && !getRenderedHosts(component) ? new WeakRef(childHost) : undefined,
 			target: new WeakRef(target),
 			next: result.focusFallback,
 		};
@@ -485,6 +485,10 @@ interface SelectionLines {
 	selectionX?: number;
 }
 
+interface SelectionSource extends SelectionLines {
+	rows: Component[typeof SELECTION_ROWS];
+}
+
 interface HorizontalLines extends SelectionLines {
 	kind: "columns";
 	children: readonly Component[];
@@ -686,18 +690,19 @@ export class ChildLines {
 	): { row: number; col?: number; component: Component; path?: readonly number[]; parent?: ParentPath } | undefined {
 		const found = followPath(this, anchor.path, component, anchor);
 		if (!found?.lines.length) return undefined;
-		const position = this.resolvePlace(anchor, found);
+		const position = this.resolvePlace(anchor, found, component === undefined);
 		if (!position || !found.path) return position;
 		return { ...position, path: found.path, parent: found.parent };
 	}
 
-	private resolvePlace(anchor: Omit<ChildLinesAnchor, "component">, found: ChildLinesLeaf) {
+	private resolvePlace(anchor: Omit<ChildLinesAnchor, "component">, found: ChildLinesLeaf, isRebuilt = false) {
 		const { lines, component } = found;
 		const { place, textBefore } = anchor;
 		if (place.kind === "cell" || place.kind === "empty" || place.kind === "prefix") {
 			if (place.resolved.lines.deref() !== lines) {
 				const target = selectionPosition(component, found, { kind: "place", textBefore, place });
 				if (!target || target.place.prefixHash !== place.prefixHash) return undefined;
+				if (isRebuilt && !hasSameSpacing(place, target.place, component[LITERAL_TEXT])) return undefined;
 				place.resolved = target.place.resolved;
 			}
 			place.resolved.origin = found.col + (found.selectionX ?? 0);
@@ -773,10 +778,12 @@ interface SelectionColumn {
 type SelectionPlace = {
 	readonly tableCell?: TableCell;
 	readonly prefixHash: number;
+	readonly source: SelectionSource;
 	resolved: {
 		lines: WeakRef<readonly string[]>;
 		row: number;
 		col?: number;
+		isMissing?: boolean;
 		origin?: number;
 		column?: SelectionColumn;
 	};
@@ -918,14 +925,20 @@ function selectionPosition(
 	let firstRowLength = 0;
 	let targetOffset = target.kind === "place" && target.place.kind === "cell" ? target.place.runOffset : 0;
 	let blankRowsAbove = 0;
-	const { lines } = output;
+	const { lines, selectionX } = output;
 	const rows = component[SELECTION_ROWS];
+	const source: SelectionSource = { lines, selectionX, rows };
 	const isLiteral = component[LITERAL_TEXT];
 	const savedCell = target.kind === "place" ? target.place.tableCell : undefined;
 	const inTable = target.kind === "column" ? !!rows?.get(target.row)?.generatedSeparatorColumns : !!savedCell;
 	let previousCell: TableCell | undefined;
 	let hit: ReturnType<typeof textCell> | undefined;
-	for (const span of selectionSpansInSourceOrder(output, rows)) {
+	const isDivider = target.kind === "place" && target.place.kind === "prefix";
+	const limit =
+		target.kind === "place" ? target.textBefore + Number(target.place.kind === "cell") : Number.POSITIVE_INFINITY;
+	let last: SelectionSpan | undefined;
+	let lastIndex = 0;
+	spans: for (const span of selectionSpansInSourceOrder(output, rows)) {
 		const { row, line, text, barIndices, firstBar, start, end, tableCell } = span;
 		if (inTable) {
 			if (!tableCell) continue;
@@ -965,7 +978,13 @@ function selectionPosition(
 					target.place.blankRowsAbove === blankRowsAbove
 						? target.place
 						: undefined;
-				if (saved ? saved.index !== prefixIndex : selected?.textBefore !== index) continue;
+				if (saved ? saved.index !== prefixIndex : selected?.textBefore !== index) {
+					if (isDivider) {
+						last = span;
+						lastIndex = index;
+					}
+					continue;
+				}
 				const position = selected ?? textCell(line, { kind: "text", textBefore: index });
 				const cellOffset = cell ? cell.col - position.col : (saved?.cellOffset ?? 0);
 				const resolved = { lines: new WeakRef(lines), row, col: Math.max(0, position.col + cellOffset) };
@@ -978,6 +997,7 @@ function selectionPosition(
 						blankRowsAbove,
 						tableCell,
 						prefixHash,
+						source,
 						resolved,
 					},
 				};
@@ -987,6 +1007,7 @@ function selectionPosition(
 			if (isDecoration && code === previous && code >= 0x2500 && code <= 0x259f) {
 				runOffset++;
 			} else {
+				if (textBefore === limit) break spans;
 				previous = code;
 				runOffset = 0;
 				firstRowLength = text.length - index;
@@ -998,7 +1019,8 @@ function selectionPosition(
 				if (selected?.textBefore !== index) continue;
 				cellOffset = target.cell.col - selected.col;
 			} else {
-				if (textBefore - 1 > target.textBefore) return undefined;
+				last = span;
+				lastIndex = index;
 				if (textBefore - 1 !== target.textBefore || target.place.kind !== "cell") continue;
 				const saved = target.place.spanningRun;
 				if (runOffset === 0 && saved && firstRowLength !== saved.firstRowLength) {
@@ -1020,7 +1042,7 @@ function selectionPosition(
 			const resolved = { lines: new WeakRef(lines), row, col: Math.max(0, position.col + offset) };
 			return {
 				textBefore: textBefore - 1,
-				place: { kind: "cell", cellOffset, runOffset, spanningRun, tableCell, prefixHash, resolved },
+				place: { kind: "cell", cellOffset, runOffset, spanningRun, tableCell, prefixHash, source, resolved },
 			};
 		}
 		if (end === text.length && text.length === barIndices.length) {
@@ -1031,13 +1053,73 @@ function selectionPosition(
 				target.place.blankRowsAbove === blankRowsAbove;
 			if (cell || isBlankTarget) {
 				const resolved = { lines: new WeakRef(lines), row };
-				return { textBefore, place: { kind: "empty", blankRowsAbove, tableCell, prefixHash, resolved } };
+				return { textBefore, place: { kind: "empty", blankRowsAbove, tableCell, prefixHash, source, resolved } };
 			}
+		}
+		if (bars - firstBar === end - start) {
 			blankRowsAbove++;
 			previous = 0;
 		}
 	}
-	return undefined;
+	if (target.kind !== "place" || !last || textBefore !== limit) return undefined;
+	const { place } = target;
+	if (place.kind === "empty" || (place.kind === "cell" && place.spanningRun)) return undefined;
+	const { row, line, text, end } = last;
+	if (isDivider && !savedCell && !rows?.get(row)?.prefixes.length) return undefined;
+	const isFollowed = isDivider && lastIndex + 1 < end;
+	const nearest = textCell(line, { kind: "text", textBefore: isFollowed ? lastIndex + 1 : lastIndex });
+	let { col } = nearest;
+	if (place.kind === "cell") col += Math.max(0, place.cellOffset);
+	else if (!isFollowed) {
+		col += visibleWidth(text.slice(nearest.textBefore, nearest.textBefore + nearest.length));
+	}
+	const resolved = { lines: new WeakRef(lines), row, col, isMissing: isDivider };
+	return { textBefore: target.textBefore, place: { ...place, prefixHash, source, resolved } };
+}
+
+function hasSameSpacing(saved: SelectionPlace, rebuilt: SelectionPlace, isLiteral = false): boolean {
+	const before = spacedText(saved, isLiteral);
+	const after = spacedText(rebuilt, isLiteral);
+	let from = 0;
+	let to = 0;
+	while (from < before.length && to < after.length) {
+		if (before[from] === after[to]) {
+			from++;
+			to++;
+			continue;
+		}
+		const isRowBreak = before[from] === "\n" || after[to] === "\n";
+		while (/\s/.test(before[from])) from++;
+		while (/\s/.test(after[to])) to++;
+		if (!isRowBreak) return before[from] !== after[to];
+	}
+	return true;
+}
+
+function spacedText({ source, tableCell }: SelectionPlace, isLiteral: boolean): string {
+	let content = "";
+	for (const span of selectionSpansInSourceOrder(source, source.rows)) {
+		if (tableCell && (span.tableCell?.row !== tableCell.row || span.tableCell.column !== tableCell.column)) continue;
+		const isDecoration = !isLiteral || source.rows?.get(span.row)?.isDecoration;
+		let gap = "\n";
+		let textBefore = 0;
+		for (let index = 0; index < span.line.length && textBefore < span.end; index++) {
+			const char = span.line[index];
+			if (/\s/.test(char)) {
+				if (gap !== "\n") gap = isLiteral ? gap + char : " ";
+				continue;
+			}
+			const position = textBefore++;
+			if (position < span.start) continue;
+			if (span.barIndices.includes(position) || (isDecoration && char >= "\u2500" && char <= "\u259f")) {
+				gap = "\n";
+				continue;
+			}
+			content += gap + char;
+			gap = "";
+		}
+	}
+	return content;
 }
 
 function remainingRun(
@@ -1275,15 +1357,34 @@ interface HostOutput {
 	width: number;
 }
 
+interface RenderOutput {
+	host: Component;
+	lines: readonly string[];
+}
+
+interface RenderedHost {
+	host: WeakRef<Component>;
+	/** Row of the component's output where the host starts. */
+	y: number;
+	/** The host's lines are the component's whole output. */
+	isWhole: boolean;
+}
+
 const outputHosts = new WeakMap<readonly string[], WeakRef<Component>>();
-const renderedHosts = new WeakMap<Component, HostOutput>();
+const renderedHosts = new WeakMap<Component, readonly RenderedHost[]>();
+const returnedHosts = new WeakMap<Component, WeakMap<readonly string[], readonly RenderedHost[]>>();
 const candidateOutputs = new WeakMap<Component, readonly HostOutput[]>();
-const renderOutputs: (readonly string[])[] = [];
+const renderOutputs: RenderOutput[] = [];
 let renderDepth = 0;
 
 export function recordHostOutput<Lines extends readonly string[]>(host: Component, lines: Lines): Lines {
 	if (outputHosts.get(lines)?.deref() !== host) outputHosts.set(lines, new WeakRef(host));
-	if (renderDepth) renderOutputs.push(lines);
+	return recordRenderOutput(host, lines);
+}
+
+/** Record `host` for the component rendering it, without taking the array over from the child that made it. */
+export function recordRenderOutput<Lines extends readonly string[]>(host: Component, lines: Lines): Lines {
+	if (renderDepth) renderOutputs.push({ host, lines });
 	return lines;
 }
 
@@ -1292,68 +1393,111 @@ function rememberCandidates(component: Component, width: number, start: number):
 	const known = candidateOutputs.get(component);
 	const added: HostOutput[] = [];
 	for (let index = start; index < renderOutputs.length; index++) {
-		const lines = renderOutputs[index];
-		const host = outputHosts.get(lines);
-		if (!host || host.deref() === component) continue;
-		if (known?.some((candidate) => candidate.width === width && candidate.lines.deref() === lines)) continue;
-		added.push({ host, lines: new WeakRef(lines), width });
+		const { host, lines } = renderOutputs[index];
+		if (host === component) continue;
+		if (
+			known?.some(
+				(candidate) =>
+					candidate.width === width && candidate.lines.deref() === lines && candidate.host.deref() === host,
+			)
+		) {
+			continue;
+		}
+		added.push({ host: new WeakRef(host), lines: new WeakRef(lines), width });
 	}
 	if (!added.length) return;
+	const rendered = new Set(renderOutputs.slice(start).map(({ lines }) => lines));
 	const kept = (known ?? []).filter((candidate) => {
 		const host = candidate.host.deref();
 		const lines = candidate.lines.deref();
 		if (!host || !lines) return false;
-		if (candidate.width !== width || renderOutputs.includes(lines, start)) return true;
+		if (candidate.width !== width || rendered.has(lines)) return true;
 		return !added.some((output) => output.host.deref() === host);
 	});
 	candidateOutputs.set(component, [...kept, ...added]);
 }
 
-/** Keep the transformed array `component` returned for a host, replacing the last one for that host and width. */
-function rememberTransformed(component: Component, output: HostOutput): void {
-	const kept = (candidateOutputs.get(component) ?? []).filter(({ host, lines, width }) => {
-		const candidate = lines.deref();
-		if (!candidate) return false;
-		return outputHosts.has(candidate) || width !== output.width || host.deref() !== output.host.deref();
-	});
-	candidateOutputs.set(component, [...kept, output]);
+function visibleText(lines: readonly string[]): string {
+	return `\n${lines.map((line) => stripTerminalSequences(line).trimEnd()).join("\n")}\n`;
 }
 
-function sameVisibleLines(a: readonly string[], b: readonly string[]): boolean {
-	if (a.length !== b.length) return false;
-	for (let row = 0; row < a.length; row++) {
-		if (a[row] === b[row]) continue;
-		if (stripTerminalSequences(a[row]).trimEnd() !== stripTerminalSequences(b[row]).trimEnd()) return false;
+/** The host whose lines are the whole output: empty when several match, undefined when none does. */
+function findWholeHost(
+	component: Component,
+	text: string,
+	height: number,
+	outputs: readonly RenderOutput[],
+): readonly RenderedHost[] | undefined {
+	const hosts = new Set<Component>();
+	for (const { host, lines } of outputs) {
+		if (lines.length === height && visibleText(lines) === text) hosts.add(host);
 	}
-	return true;
+	if (!hosts.size) return undefined;
+	const [host] = hosts;
+	return hosts.size > 1 || host === component ? [] : [{ host: new WeakRef(host), y: 0, isWhole: true }];
 }
 
-function transformedOutputHost(
+/**
+ * The hosts whose lines are part of the output. Hosts with the same text count only when it appears once for each of
+ * them, and a slice shared by different hosts belongs to none.
+ */
+function findHostSlices(component: Component, text: string, outputs: readonly RenderOutput[]): RenderedHost[] {
+	const hostsByText = new Map<string, Set<Component>>();
+	for (const { host, lines } of outputs) {
+		const part = visibleText(lines);
+		if (!part.trim()) continue;
+		const hosts = hostsByText.get(part);
+		if (hosts) hosts.add(host);
+		else hostsByText.set(part, new Set([host]));
+	}
+	const slices: { host?: Component; from: number; to: number }[] = [];
+	for (const [part, hosts] of hostsByText) {
+		const starts: number[] = [];
+		for (let from = text.indexOf(part); from >= 0; from = text.indexOf(part, from + 1)) starts.push(from);
+		const ordered = hosts.size === starts.length ? [...hosts] : [];
+		for (const [index, from] of starts.entries()) {
+			slices.push({ host: ordered[index], from, to: from + part.length - 1 });
+		}
+	}
+	const found: RenderedHost[] = [];
+	for (const { host, from, to } of slices) {
+		if (!host || host === component) continue;
+		if (slices.some((other) => other.host !== host && other.from < to && other.to > from)) continue;
+		found.push({ host: new WeakRef(host), y: text.slice(0, from).split("\n").length - 1, isWhole: false });
+	}
+	return found;
+}
+
+function findRenderedHosts(
 	component: Component,
 	lines: readonly string[],
 	start: number,
-): WeakRef<Component> | undefined {
-	let match: WeakRef<Component> | undefined;
-	for (let index = start; index < renderOutputs.length; index++) {
-		const candidate = renderOutputs[index];
-		if (!sameVisibleLines(candidate, lines)) continue;
-		const host = outputHosts.get(candidate);
-		if (match && match.deref() !== host?.deref()) return undefined;
-		match = host;
+): readonly RenderedHost[] | undefined {
+	const returned = returnedHosts.get(component)?.get(lines);
+	const isCached = renderOutputs.length === start;
+	if (isCached && returned) return returned;
+	let owner: Component | undefined;
+	for (let index = renderOutputs.length - 1; index >= start && !owner; index--) {
+		if (renderOutputs[index].lines === lines) owner = renderOutputs[index].host;
 	}
-	const remembered = candidateOutputs.get(component);
-	if (match || !remembered) return match;
-	const returnedBefore = remembered.find((output) => output.lines.deref() === lines);
-	if (returnedBefore) return returnedBefore.host;
+	owner ??= outputHosts.get(lines)?.deref();
+	if (owner) return owner === component ? undefined : [{ host: new WeakRef(owner), y: 0, isWhole: true }];
 	// Without any host rendered, equal text alone could be a replacement that is not a host.
-	if (renderOutputs.length === start) return undefined;
-	for (const { host, lines: rememberedLines } of remembered) {
-		const candidate = rememberedLines.deref();
-		if (!candidate || !host.deref() || !sameVisibleLines(candidate, lines)) continue;
-		if (match && match.deref() !== host.deref()) return undefined;
-		match = host;
-	}
-	return match;
+	if (isCached || !lines.length) return undefined;
+	const remembered = candidateOutputs.get(component);
+	if (!remembered) return undefined;
+	const text = visibleText(lines);
+	const rendered = renderOutputs.slice(start);
+	const whole = findWholeHost(component, text, lines.length, rendered);
+	if (whole) return whole;
+	const slices = findHostSlices(component, text, rendered);
+	if (!slices.length && returned) return returned;
+	const cached = remembered.flatMap((output) => {
+		const host = output.host.deref();
+		const cachedLines = output.lines.deref();
+		return host && cachedLines ? [{ host, lines: cachedLines }] : [];
+	});
+	return findWholeHost(component, text, lines.length, cached) ?? slices;
 }
 
 export function renderComponent(component: Component, width: number): readonly string[] {
@@ -1362,16 +1506,18 @@ export function renderComponent(component: Component, width: number): readonly s
 	try {
 		const lines = component.render(width);
 		rememberCandidates(component, width, start);
-		const host = outputHosts.get(lines) ?? transformedOutputHost(component, lines, start);
-		const previous = renderedHosts.get(component);
-		if (previous && previous.lines.deref() === lines) {
-			if (previous.host === host || (!host && renderOutputs.length === start)) return lines;
+		const hosts = findRenderedHosts(component, lines, start);
+		if (!hosts?.length) {
+			renderedHosts.delete(component);
+			return lines;
 		}
-		if (host && host.deref() !== component) {
-			const output = { host, lines: new WeakRef(lines), width };
-			renderedHosts.set(component, output);
-			if (!outputHosts.has(lines)) rememberTransformed(component, output);
-		} else if (previous) renderedHosts.delete(component);
+		renderedHosts.set(component, hosts);
+		let returned = returnedHosts.get(component);
+		if (!returned) {
+			returned = new WeakMap();
+			returnedHosts.set(component, returned);
+		}
+		returned.set(lines, hosts);
 		return lines;
 	} finally {
 		if (renderOutputs.length !== start) renderOutputs.length = start;
@@ -1379,8 +1525,9 @@ export function renderComponent(component: Component, width: number): readonly s
 	}
 }
 
-export function getRenderedHost(component: Component): Component | undefined {
-	return renderedHosts.get(component)?.host.deref();
+/** The private hosts whose lines are in the output `component` returned last. */
+export function getRenderedHosts(component: Component): readonly RenderedHost[] | undefined {
+	return renderedHosts.get(component);
 }
 
 /** Render one child into an entry, returning `previous` when its output is the same object as then. */
