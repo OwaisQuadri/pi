@@ -256,6 +256,34 @@ it("toolExecution_previewEnablesInputOnPress_receivesKeys", () => {
 	expect(events).toEqual(["original:press", "original:p"]);
 });
 
+it("toolExecution_disabledOuterGetter_sendsKeysOnlyWhileMiddleHostRemains", () => {
+	const read = vi.fn(() => undefined);
+	const input = vi.fn<(key: string) => void>();
+	const outer = new Container();
+	Object.defineProperty(outer, "handleInput", { get: read });
+	const middle = Object.assign(new Container(), { handleInput: input });
+	const child: Component = {
+		render: () => ["open preview"],
+		invalidate: () => {},
+		handleMouse: (event) => ({ handled: true, focus: event.type === "press" }),
+	};
+	middle.addChild(child);
+	outer.addChild(middle);
+	const { ui, terminal } = renderToolPage([imageFixture().broken], "fallback", () => outer);
+	const row = ui.getScreenLines().findIndex((line) => line.includes("open preview")) + 1;
+	expect(row).toBeGreaterThan(0);
+	terminal.sendInput(`\x1b[<0;2;${row}M`);
+	terminal.sendInput(`\x1b[<0;2;${row}m`);
+	expect(read).not.toHaveBeenCalled();
+	terminal.sendInput("p");
+	expect(read).toHaveBeenCalledOnce();
+	expect(input).toHaveBeenCalledExactlyOnceWith("p");
+	outer.removeChild(middle);
+	outer.addChild(child);
+	terminal.sendInput("q");
+	expect(input).toHaveBeenCalledOnce();
+});
+
 it("toolExecution_reusedContainerKeepsNestedChild_preservesCaptureAndFocus", () => {
 	const { tool, ui, terminal, events, press, drag, release } = previewFixture("retain");
 	press();
