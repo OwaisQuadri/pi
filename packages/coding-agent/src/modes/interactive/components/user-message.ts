@@ -1,4 +1,4 @@
-import { Container, Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { Container, Markdown, type MarkdownTheme, PRESERVES_CHILD_LAYOUT } from "@earendil-works/pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
@@ -11,6 +11,7 @@ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
  * Component that renders a user message
  */
 export class UserMessageComponent extends Container {
+	readonly [PRESERVES_CHILD_LAYOUT] = true;
 	private text: string;
 	private markdownTheme: MarkdownTheme;
 	private outputPad: number;
@@ -37,9 +38,18 @@ export class UserMessageComponent extends Container {
 		this.rebuild();
 	}
 
-	setOutputPad(padding: number): void {
-		this.outputPad = padding;
+	setShowLinkUrls(showLinkUrls: boolean): void {
+		if (this.markdownTheme.showLinkUrls === showLinkUrls) return;
+		this.markdownTheme = { ...this.markdownTheme, showLinkUrls };
 		this.rebuild();
+	}
+
+	setOutputPad(padding: number): void {
+		if (padding === this.outputPad) return;
+		this.outputPad = padding;
+		for (const child of this.children) {
+			if (child instanceof Markdown) child.setPaddingX(padding);
+		}
 	}
 
 	private rebuild(): void {

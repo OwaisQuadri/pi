@@ -43,8 +43,36 @@ The control that receives keyboard input or the rest of a mouse drag while its w
 **Measured position**:
 A place in the document that Pi locates using actual page heights instead of estimates.
 
+**Rendered child**:
+The component that supplied the displayed text. Pi follows this child for selection, even when a different component handles input.
+
 **Generated separator**:
 A rule or border that Pi draws to show layout, such as the vertical line between table cells. The same character typed in a cell is text, not a separator.
 
 **Following**:
 The preference to keep new output in view as it arrives, distinct from a single move to the end.
+
+### Recording history
+
+**Live row**:
+An item Pi has displayed but has not yet recorded in the session. This can include the result of a finished command.
+_Avoid_: Running command, pending row
+
+**Saved entry**:
+An item recorded in the session with its own entry ID, whether visible or not.
+_Avoid_: Visible row
+
+**Entry output**:
+A visible item or space that Pi displays for one **Saved entry**. One assistant entry can produce a reply, tool results, a space and a cache miss notice.
+
+**Current input target**:
+A component in the displayed output that holds keyboard focus or receives mouse input. A renderer can replace this component without replacing its parent.
+
+**Keyboard fallback**:
+The next control that can receive a key if the current control has no handler. It must still belong to the displayed preview.
+
+**Warning record**:
+The set of images whose last display read failed. A live result and its recorded copy share this record without keeping the images alive.
+
+**Row owner**:
+The part of an interactive tool row or custom message that tracks its input targets and handles unavailable images. Pi keeps the same owner across result changes until it unmounts the row.

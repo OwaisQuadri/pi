@@ -29,30 +29,28 @@ type EditToolResultLike = {
 	content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 	details?: EditToolDetails;
 };
-type EditCallRenderComponent = Box & {
+class EditCallRenderComponent extends Box {
 	preview?: EditPreview;
 	previewArgsKey?: string;
-	previewPending?: boolean;
-	settledError?: boolean;
-};
-function createEditCallRenderComponent(): EditCallRenderComponent {
-	return Object.assign(new Box(1, 1, (text: string) => text), {
-		preview: undefined as EditPreview | undefined,
-		previewArgsKey: undefined as string | undefined,
-		previewPending: false,
-		settledError: false,
-	});
+	previewPending = false;
+	settledError = false;
+	readonly header = new Text("", 0, 0);
+	readonly spacer = new Spacer(1);
+	readonly body = new Text("", 0, 0);
+}
+class EditResultRenderComponent extends Container {
+	readonly spacer = new Spacer(1);
+	readonly output = new Text("", 0, 0);
 }
 function getEditCallRenderComponent(state: EditRenderState, lastComponent: unknown): EditCallRenderComponent {
-	if (lastComponent instanceof Box) {
-		const component = lastComponent as EditCallRenderComponent;
-		state.callComponent = component;
-		return component;
+	if (lastComponent instanceof EditCallRenderComponent) {
+		state.callComponent = lastComponent;
+		return lastComponent;
 	}
 	if (state.callComponent) {
 		return state.callComponent;
 	}
-	const component = createEditCallRenderComponent();
+	const component = new EditCallRenderComponent();
 	state.callComponent = component;
 	return component;
 }
@@ -138,7 +136,8 @@ function buildEditCallComponent(
 	component.setBgFn(getEditHeaderBg(component.preview, component.settledError, theme));
 	component.setPaddingX(outputPad);
 	component.clear();
-	component.addChild(new Text(formatEditCall(args, theme, cwd), 0, 0));
+	component.header.setText(formatEditCall(args, theme, cwd));
+	component.addChild(component.header);
 
 	if (!component.preview) {
 		return component;
@@ -146,8 +145,9 @@ function buildEditCallComponent(
 
 	const body =
 		"error" in component.preview ? theme.fg("error", component.preview.error) : renderDiff(component.preview.diff);
-	component.addChild(new Spacer(1));
-	component.addChild(new Text(body, 0, 0));
+	component.body.setText(body);
+	component.addChild(component.spacer);
+	component.addChild(component.body);
 	return component;
 }
 function setEditPreview(
@@ -240,13 +240,18 @@ export const editRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rende
 			theme,
 			context.isError,
 		);
-		const component = (context.lastComponent as Container | undefined) ?? new Container();
+		const component =
+			context.lastComponent instanceof EditResultRenderComponent
+				? context.lastComponent
+				: new EditResultRenderComponent();
 		component.clear();
 		if (!output) {
 			return component;
 		}
-		component.addChild(new Spacer(1));
-		component.addChild(new Text(output, context.outputPad, 0));
+		component.output.setText(output);
+		component.output.setPaddingX(context.outputPad);
+		component.addChild(component.spacer);
+		component.addChild(component.output);
 		return component;
 	},
 };

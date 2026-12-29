@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -128,8 +129,23 @@ interface PreparedFrame {
 	cursorPos: { row: number; col: number } | null;
 }
 
+function scrollbackDigest(lines: readonly string[], end: number): string | undefined {
+	if (end === 0) return "";
+	if (end > lines.length) return undefined;
+	const hash = createHash("sha256");
+	const length = Buffer.allocUnsafe(4);
+	for (let i = 0; i < end; i++) {
+		const line = lines[i]!;
+		if (isImageLine(line)) return undefined;
+		length.writeUInt32LE(line.length);
+		hash.update(length).update(line, "utf16le");
+	}
+	return hash.digest("hex");
+}
+
 export interface TuiMainScreenRenderState {
 	previousLines: string[];
+	scrollbackDigest: string | undefined;
 	previousWidth: number;
 	previousHeight: number;
 	cursorRow: number;
@@ -153,10 +169,15 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private hardwareCursorRow = 0;
 	private maxLinesRendered = 0;
 	private previousViewportTop = 0;
+	private restoredState?: TuiMainScreenRenderState;
 
 	captureRenderState(): TuiMainScreenRenderState {
+		if (this.restoredState) return this.restoredState;
 		return {
-			previousLines: [...this.previousLines],
+			previousLines: this.previousLines
+				.slice(this.previousViewportTop)
+				.map((line) => (isImageLine(line) ? REDRAW_LINE : line)),
+			scrollbackDigest: scrollbackDigest(this.previousLines, this.previousViewportTop),
 			previousWidth: this.previousWidth,
 			previousHeight: this.previousHeight,
 			cursorRow: this.cursorRow,
@@ -167,7 +188,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	restoreRenderState(state: TuiMainScreenRenderState): void {
-		this.previousLines = state.previousLines.map((line) => (isImageLine(line) ? REDRAW_LINE : line));
+		this.restoredState = state;
+		this.previousLines = [];
 		this.previousRawLines = [];
 		this.previousPureRows = 0;
 		this.previousKittyRows = new Set();
@@ -181,6 +203,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	protected override resetRenderState(): void {
+		this.restoredState = undefined;
 		this.previousLines = [];
 		this.previousRawLines = [];
 		this.previousPureRows = 0;
@@ -194,9 +217,11 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	protected override beforeTerminalStop(options: TuiStopOptions): void {
-		if (options.preserveScreen || this.previousLines.length === 0) return;
+		const targetRow = this.restoredState
+			? this.previousViewportTop + this.restoredState.previousLines.length
+			: this.previousLines.length;
+		if (options.preserveScreen || targetRow === 0) return;
 		this.terminal.write(" ");
-		const targetRow = this.previousLines.length;
 		const lineDiff = targetRow - this.hardwareCursorRow;
 		if (lineDiff > 0) this.terminal.write(`\x1b[${lineDiff}B`);
 		else if (lineDiff < 0) this.terminal.write(`\x1b[${-lineDiff}A`);
@@ -420,6 +445,23 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			fs.mkdirSync(path.dirname(logPath), { recursive: true });
 			fs.appendFileSync(logPath, msg);
 		};
+
+		const restored = this.restoredState;
+		if (restored) {
+			this.restoredState = undefined;
+			const top = restored.previousViewportTop;
+			if (
+				restored.scrollbackDigest === undefined ||
+				newLines.length < top ||
+				scrollbackDigest(newLines, top) !== restored.scrollbackDigest
+			) {
+				logRedraw("restored scrollback needs replay");
+				fullRender(true);
+				return;
+			}
+			this.previousLines = newLines.slice(0, top);
+			for (const line of restored.previousLines) this.previousLines.push(line);
+		}
 
 		// First render - just output everything without clearing (assumes clean screen)
 		if (this.previousLines.length === 0 && !widthChanged && !heightChanged) {

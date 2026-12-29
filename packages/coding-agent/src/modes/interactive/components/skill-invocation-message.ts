@@ -35,8 +35,18 @@ export class SkillInvocationMessageComponent extends Box {
 		this.updateDisplay();
 	}
 
+	get isExpanded(): boolean {
+		return this.expanded;
+	}
+
 	setExpanded(expanded: boolean): void {
 		this.expanded = expanded;
+		this.updateDisplay();
+	}
+
+	setShowLinkUrls(showLinkUrls: boolean): void {
+		if (this.markdownTheme.showLinkUrls === showLinkUrls) return;
+		this.markdownTheme = { ...this.markdownTheme, showLinkUrls };
 		this.updateDisplay();
 	}
 

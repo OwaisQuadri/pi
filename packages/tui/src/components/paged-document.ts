@@ -238,6 +238,10 @@ export class ScrollPage implements Component {
 	}
 }
 
+interface InputOwner {
+	readonly active?: Component;
+}
+
 interface PageHeight {
 	estimate: number | undefined;
 	height: number;
@@ -411,6 +415,7 @@ export class PagedDocument extends Container {
 	private readonly owner = new WeakRef(this);
 	private readonly mounted = new Map<ScrollPage, number>();
 	private painted?: WeakSet<ScrollPage>;
+	private inputTransfers?: WeakMap<Component, { owner: InputOwner; destination: ScrollPage }>;
 	private jump?: (PageMarker & { atEnd?: boolean; prompt?: { pattern: RegExp; pageHeight: number } }) | "end";
 	readonly selectionMarkers = new Set<PageMarker>();
 	private readonly replaced = new Set<ScrollPage>();
@@ -428,18 +433,35 @@ export class PagedDocument extends Container {
 		return this.fullOutput;
 	}
 
+	transferInputUntilLayout(owner: InputOwner, destination: ScrollPage): void {
+		if (!owner.active) return;
+		this.inputTransfers ??= new WeakMap();
+		this.inputTransfers.set(owner.active, { owner, destination });
+	}
+
+	private isInputTransferred(row: Component): boolean {
+		const transfer = this.inputTransfers?.get(row);
+		return transfer?.owner.active === row && this.body.children.includes(transfer.destination);
+	}
+
 	containsTarget(target: Component, height: number): boolean {
 		const inGroup = (output: ChildLines, top: number) =>
 			output.regions(top).some(({ component, y, height: childHeight }) => {
 				const visibleHeight = Math.min(childHeight, height - y);
 				if (visibleHeight <= 0 || !containsInputTarget(component, target, visibleHeight)) return false;
-				return this.header.includes(component) || ownsChild(this.body.children, component, target);
+				return (
+					this.header.includes(component) ||
+					ownsChild(this.body.children, component, target) ||
+					this.isInputTransferred(component)
+				);
 			});
 		if (this.fullOutput) return inGroup(this.fullOutput, 0);
 		return this.pages.some(({ source, output, top }) => {
 			if (!output?.height || top >= height) return false;
 			if (!(source instanceof ScrollPage)) return inGroup(output, top);
-			return containsTarget(source, target) && this.body.children.includes(source);
+			if (!containsInputTarget(source, target)) return false;
+			if (this.body.children.includes(source)) return true;
+			return source.children.some((row) => this.isInputTransferred(row) && containsInputTarget(row, target));
 		});
 	}
 
@@ -466,6 +488,7 @@ export class PagedDocument extends Container {
 	}
 
 	resetLayout(): void {
+		this.inputTransfers = undefined;
 		if (this.pages.length) this.savedHeights = this.pages.map(({ estimate, height }) => ({ estimate, height }));
 		this.pages = [];
 		this.lastChildren = [];
@@ -662,7 +685,14 @@ export class PagedDocument extends Container {
 				key: this.getItemKey?.(child),
 			};
 		}
-		return { index, row, col: cell?.col, anchor, item, leaf: new WeakRef(component) };
+		return {
+			index,
+			row,
+			col: cell?.col,
+			anchor,
+			item,
+			leaf: new WeakRef(component),
+		};
 	}
 
 	private *ordinaryPositions(
@@ -903,6 +933,10 @@ export class PagedDocument extends Container {
 		resizeAnchor?: ChildLinesAnchor,
 	): { height: number; top: number; isResized: boolean } | undefined {
 		this.painted = undefined;
+		if (this.inputTransfers) {
+			this.inputTransfers = undefined;
+			isReusable = false;
+		}
 		const wasPaged = this.pages.length > 0 || this.savedHeights !== undefined;
 		const isResized = this.savedHeights !== undefined || width !== (previousContent?.width ?? this.width);
 		if (!isReusable || !this.lastChildren.length) this.syncPages();

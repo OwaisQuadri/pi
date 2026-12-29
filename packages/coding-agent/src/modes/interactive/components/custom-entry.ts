@@ -13,13 +13,14 @@ export class CustomEntryComponent extends Container {
 	private entry: CustomEntry<unknown>;
 	private renderer: EntryRenderer;
 	private customComponent?: Component;
-	private _expanded = false;
+	private _expanded: boolean;
 	private outputPad: number;
 
-	constructor(entry: CustomEntry<unknown>, renderer: EntryRenderer, outputPad = 1) {
+	constructor(entry: CustomEntry<unknown>, renderer: EntryRenderer, outputPad = 1, isExpanded = false) {
 		super();
 		this.entry = entry;
 		this.renderer = renderer;
+		this._expanded = isExpanded;
 		this.outputPad = outputPad;
 		this.rebuild();
 	}
