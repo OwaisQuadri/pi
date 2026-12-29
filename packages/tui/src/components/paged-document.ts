@@ -123,8 +123,9 @@ export class ScrollPage implements Component {
 			if (mounted && delegate?.mount.deref() === mounted) {
 				const host = delegate.host.deref();
 				if (!host || !containsInputTarget(this.content, host)) return false;
-				const childHost = delegate.childHost?.deref();
-				return !delegate.childHost || (!!childHost && containsInputTarget(childHost, target));
+				if (!delegate.childHost) return true;
+				const childHost = delegate.childHost.deref();
+				return !!childHost && containsInputTarget(host, childHost) && containsInputTarget(childHost, target);
 			}
 		}
 		return containsInputTarget(this.content, target);
@@ -226,6 +227,48 @@ export interface PageMarker extends Position {
 		| { kind: "removed" };
 }
 
+export function selectionColumnBreak(marker: PageMarker, side: "before" | "after") {
+	const { place } = marker.anchor;
+	if (place.kind === "text" || place.kind === "blank") return undefined;
+	const { column, origin = 0, row } = place.resolved;
+	if (place.tableCell) {
+		const metadata = marker.leaf.deref()?.[SELECTION_ROWS]?.get(row);
+		const index = place.tableCell.column - (metadata?.tableSeparatorsBefore ?? 0);
+		const separator = metadata?.generatedSeparatorColumns?.[side === "before" ? index - 1 : index];
+		if (separator !== undefined) return { col: origin + separator, width: 1 };
+	}
+	if (column) return { col: side === "before" ? column.x : column.x + column.width, width: 0 };
+	return undefined;
+}
+
+function sharedPathLength(from: readonly number[], to: readonly number[]): number {
+	let shared = 0;
+	while (shared < from.length && from[shared] === to[shared]) shared++;
+	return shared;
+}
+
+export function selectionCrossesColumns(start: PageMarker, end: PageMarker): boolean {
+	if (start.index !== end.index) return false;
+	const first = start.anchor.place;
+	const last = end.anchor.place;
+	if (first.kind === "text" || first.kind === "blank" || last.kind === "text" || last.kind === "blank") {
+		return false;
+	}
+	const from = start.anchor.path;
+	const to = end.anchor.path;
+	const column = first.resolved.column;
+	if (column && last.resolved.column && column.x !== last.resolved.column.x) {
+		return start.row === end.row || sharedPathLength(from, to) === from.length - column.descendants - 1;
+	}
+	return (
+		first.tableCell !== undefined &&
+		first.tableCell.row === last.tableCell?.row &&
+		first.tableCell.column !== last.tableCell.column &&
+		from.length === to.length &&
+		sharedPathLength(from, to) === from.length
+	);
+}
+
 export function selectionSourceColumns(start: PageMarker, end: PageMarker, rowOffset: number) {
 	if (start.index !== end.index) return undefined;
 	const first = start.anchor.place;
@@ -238,8 +281,7 @@ export function selectionSourceColumns(start: PageMarker, end: PageMarker, rowOf
 	if (!column && !first.tableCell && !rows) return undefined;
 	const from = start.anchor.path;
 	const to = end.anchor.path;
-	let shared = 0;
-	while (shared < from.length && from[shared] === to[shared]) shared++;
+	const shared = sharedPathLength(from, to);
 	const bounds =
 		column && shared >= from.length - column.descendants
 			? { start: column.x, end: column.x + column.width }
@@ -973,7 +1015,7 @@ export class PagedDocument extends Container {
 	findRow(top: number, viewport: number, direction: -1 | 1, pattern: RegExp): boolean {
 		const from = this.startPosition(top, viewport);
 		if (!from) return false;
-		if (this.jump === "end") this.fillViewport(from, viewport);
+		if (this.jump === "end" || (!this.jump && top !== this.lastTop)) this.fillViewport(from, viewport);
 		for (let index = from.index; index >= 0 && index < this.pages.length; index += direction) {
 			const target = this.withOutput(index, (output) => {
 				const lines = output.joinLines();
