@@ -12,7 +12,14 @@ import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
 import { LAYOUT_NODE, type LayoutComponent } from "../src/layout-node.ts";
-import { type Component, Container, PRESERVES_CHILD_LAYOUT, SELECTION_ROWS, type TuiMouseEvent } from "../src/tui.ts";
+import {
+	type Component,
+	Container,
+	PRESERVES_CHILD_LAYOUT,
+	recordHostOutput,
+	SELECTION_ROWS,
+	type TuiMouseEvent,
+} from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
 import { defaultMarkdownTheme } from "./test-themes.ts";
@@ -81,6 +88,29 @@ it("container_unchangedFramedRow_rendersAgainWithoutReadingItsText", () => {
 		root.render(20);
 		assert.equal(reads, 0);
 	}
+});
+
+it("container_uncachedWrapper_readsItsPrivateControlOncePerFrame", () => {
+	let reads = 0;
+	const lines = new Proxy(["first", "second"], {
+		get(target, key) {
+			if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+			return Reflect.get(target, key);
+		},
+	});
+	const control: Component = { render: () => recordHostOutput(control, lines), invalidate: () => {} };
+	const root = new Container();
+	root.addChild({
+		render: (width) => {
+			control.render(width);
+			return ["| first", "| second"];
+		},
+		invalidate: () => {},
+	});
+	root.render(20);
+	reads = 0;
+	root.render(20);
+	assert.equal(reads, lines.length);
 });
 
 it("pagedDocument_fixedStretchRow_readsOnlyTheTailAndItsNeighbor", () => {
