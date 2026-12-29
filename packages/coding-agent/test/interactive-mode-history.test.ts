@@ -415,8 +415,7 @@ it("toolExecution_searchFindsColdPreview_readsKeyboardImageOnlyOnKey", () => {
 	mode.renderSessionEntries(entries(assistant(pictureCall), { ...result(pictureCall), content }, ...prompts));
 	ui.renderNow();
 	expect(screen()).toContain("request 99");
-	terminal.sendInput("\x1b[102;6u");
-	terminal.sendInput("open preview");
+	searchHistory(terminal, "open preview");
 	ui.renderNow();
 	expect(screen()).toContain("1/1");
 	terminal.sendInput("\x1b");
@@ -453,8 +452,7 @@ it("rebuildChatFromMessages_failedLivePreview_keepsOnlyItsWarningUntilRetry", as
 	ui.renderNow();
 	expect(screen().match(/open preview/g)).toHaveLength(2);
 	expect(screen()).toMatch(/open preview.*\[Image unavailable\].*open preview/s);
-	terminal.sendInput("\x1b[102;6u");
-	terminal.sendInput("unavailable");
+	searchHistory(terminal, "unavailable");
 	ui.renderNow();
 	expect(screen()).toContain("1/1");
 	expect(read).toHaveBeenCalledOnce();
@@ -480,8 +478,7 @@ for (const failures of [1, 2]) {
 		ui.renderNow();
 		expect(pages()[0].isMounted).toBe(false);
 		read.mockReturnValue("QUJDRA==");
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("unavailable");
+		searchHistory(terminal, "unavailable");
 		ui.renderNow();
 		expect(screen()).toContain(`/${failures}`);
 		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(failures);
@@ -768,6 +765,7 @@ it("toolExecution_shellGetterRetainsImage_reusesShellForPaintAndInput", () => ch
 function checkRendererGetter(property: keyof ToolRenderers) {
 	const { mode, ui, screen, click, getTool } = historyFixture();
 	const { content, read } = brokenImageFixture();
+	const previewClick = vi.fn();
 	let retained: ImageContent | undefined;
 	getTool.mockReturnValue({
 		get renderShell(): "self" {
@@ -782,7 +780,9 @@ function checkRendererGetter(property: keyof ToolRenderers) {
 			if (property === "renderResult") void retained?.data;
 			return (result, { expanded }) => {
 				retained = result.content.find((block) => block.type === "image");
-				return previewControl(expanded, () => {});
+				return previewControl(expanded, (event) => {
+					if (event === "click") previewClick(expanded);
+				});
 			};
 		},
 	});
@@ -793,8 +793,10 @@ function checkRendererGetter(property: keyof ToolRenderers) {
 	mode.setToolsExpanded(true);
 	ui.renderNow();
 	if (property === "renderShell") {
+		expect(screen()).toMatch(/^expanded preview/m);
 		click("expanded preview");
 		ui.renderNow();
+		expect(previewClick).toHaveBeenCalledExactlyOnceWith(true);
 		expect(screen()).not.toContain("[Image unavailable]");
 		expect(read).not.toHaveBeenCalled();
 		return;
@@ -868,8 +870,7 @@ for (const source of ["callRender", "resultClick"]) {
 		expect(screen()).toContain("final text");
 		expect(screen()).not.toContain("before");
 		expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
-		terminal.sendInput("\x1b[102;6u");
-		terminal.sendInput("unavailable");
+		searchHistory(terminal, "unavailable");
 		ui.renderNow();
 		expect(screen()).toContain("1/1");
 		expect(read).toHaveBeenCalledOnce();
