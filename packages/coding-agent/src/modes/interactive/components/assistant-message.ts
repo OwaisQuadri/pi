@@ -5,6 +5,7 @@ import {
 	Markdown,
 	type MarkdownTheme,
 	MouseRegion,
+	PRESERVES_CHILD_LAYOUT,
 	Spacer,
 	Text,
 } from "@earendil-works/pi-tui";
@@ -29,6 +30,7 @@ interface MarkdownSlot {
  * Component that renders a complete assistant message
  */
 export class AssistantMessageComponent extends Container {
+	readonly [PRESERVES_CHILD_LAYOUT] = true;
 	private contentContainer: Container;
 	private hideThinkingBlock: boolean;
 	private markdownTheme: MarkdownTheme;
@@ -40,7 +42,7 @@ export class AssistantMessageComponent extends Container {
 	private isStreaming = false;
 	private messageId?: string;
 	private timestamp?: string;
-	private thinkingVisibilityOverrides = new Map<number, boolean>();
+	private readonly thinkingVisibilityOverrides: Map<number, boolean>;
 	private markdownSlots: MarkdownSlot[] = [];
 	private zoneLines?: { source: readonly string[]; lines: string[] };
 
@@ -53,8 +55,10 @@ export class AssistantMessageComponent extends Container {
 		markdownTransformers: readonly MarkdownTransformer[] = [],
 		messageId?: string,
 		timestamp?: string,
+		thinkingVisibilityOverrides = new Map<number, boolean>(),
 	) {
 		super();
+		this.thinkingVisibilityOverrides = thinkingVisibilityOverrides;
 
 		this.hideThinkingBlock = hideThinkingBlock;
 		this.markdownTheme = markdownTheme;
@@ -80,6 +84,12 @@ export class AssistantMessageComponent extends Container {
 		}
 	}
 
+	saveThinkingOverrides(thinking: Map<AssistantMessage, Map<number, boolean>>): void {
+		if (this.lastMessage && this.thinkingVisibilityOverrides.size) {
+			thinking.set(this.lastMessage, this.thinkingVisibilityOverrides);
+		}
+	}
+
 	setHideThinkingBlock(hide: boolean): void {
 		this.hideThinkingBlock = hide;
 		this.thinkingVisibilityOverrides.clear();
@@ -96,8 +106,21 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	setOutputPad(padding: number): void {
+		if (padding === this.outputPad) return;
 		this.outputPad = padding;
-		// Markdown takes its padding at construction.
+		for (const child of this.contentContainer.children) {
+			const content = child instanceof MouseRegion ? child.child : child;
+			if (content instanceof Markdown || content instanceof Text) content.setPaddingX(padding);
+		}
+	}
+
+	setShowLinkUrls(showLinkUrls: boolean): void {
+		if (this.markdownTheme.showLinkUrls === showLinkUrls) return;
+		this.markdownTheme = { ...this.markdownTheme, showLinkUrls };
+		this.rebuildMarkdown();
+	}
+
+	private rebuildMarkdown(): void {
 		this.markdownSlots = [];
 		if (this.lastMessage) {
 			this.updateContent(this.lastMessage);

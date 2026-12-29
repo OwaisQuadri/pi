@@ -1,8 +1,27 @@
-import type { TextContent } from "@earendil-works/pi-ai";
-import type { Component } from "@earendil-works/pi-tui";
-import { Box, Container, Markdown, type MarkdownTheme, Spacer, Text } from "@earendil-works/pi-tui";
+import {
+	Box,
+	type Component,
+	Container,
+	getCapabilities,
+	Image,
+	Markdown,
+	type MarkdownTheme,
+	PRESERVES_CHILD_LAYOUT,
+	Spacer,
+	Text,
+	type TuiMouseEvent,
+} from "@earendil-works/pi-tui";
 import type { MarkdownTransformer, MessageRenderer } from "../../../core/extensions/types.ts";
 import type { CustomMessage } from "../../../core/messages.ts";
+import { SETTINGS_DEFAULTS } from "../../../core/settings-defaults.ts";
+import {
+	getCustomMessageText,
+	getImageIndicator,
+	imagesForDisplay,
+	RendererRow,
+	readImageForDisplay,
+	UNAVAILABLE_IMAGE,
+} from "../../../core/tools/render-utils.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
@@ -16,8 +35,11 @@ export class CustomMessageComponent extends Container {
 	private customRenderer?: MessageRenderer;
 	private box: Box;
 	private customComponent?: Component;
+	private readonly row = new RendererRow();
+	private showImages: boolean;
+	private imageWidthCells: number;
 	private markdownTheme: MarkdownTheme;
-	private _expanded = false;
+	private _expanded: boolean;
 	private outputPad: number;
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private messageId?: string;
@@ -31,15 +53,25 @@ export class CustomMessageComponent extends Container {
 		markdownTransformers: readonly MarkdownTransformer[] = [],
 		messageId?: string,
 		timestamp?: string,
+		imageOptions: { showImages: boolean; imageWidthCells: number } = SETTINGS_DEFAULTS.terminal,
+		isExpanded = false,
 	) {
 		super();
-		this.message = message;
+		this._expanded = isExpanded;
+		let content = message.content;
+		if (typeof content !== "string") {
+			if (customRenderer) content = this.row.contentForRenderer(content);
+			else this.row.restoreWarnings(content);
+		}
+		this.message = content === message.content ? message : { ...message, content };
 		this.customRenderer = customRenderer;
 		this.markdownTheme = markdownTheme;
 		this.outputPad = outputPad;
 		this.markdownTransformers = markdownTransformers;
 		this.messageId = messageId;
 		this.timestamp = timestamp;
+		this.showImages = imageOptions.showImages;
+		this.imageWidthCells = imageOptions.imageWidthCells;
 
 		this.addChild(new Spacer(1));
 
@@ -52,20 +84,61 @@ export class CustomMessageComponent extends Container {
 	setExpanded(expanded: boolean): void {
 		if (this._expanded !== expanded) {
 			this._expanded = expanded;
-			this.rebuild();
+			if (this.customRenderer) this.rebuild();
 		}
+	}
+
+	setShowLinkUrls(showLinkUrls: boolean): void {
+		if (this.markdownTheme.showLinkUrls === showLinkUrls) return;
+		this.markdownTheme = { ...this.markdownTheme, showLinkUrls };
+		if (!this.customComponent) this.rebuild();
+	}
+
+	setShowImages(show: boolean): void {
+		if (this.showImages === show) return;
+		this.showImages = show;
+		if (this.row.isFallback) this.rebuild();
+	}
+
+	setImageWidthCells(width: number): void {
+		if (this.imageWidthCells === width) return;
+		this.imageWidthCells = width;
+		if (this.row.isFallback) this.rebuild();
 	}
 
 	setOutputPad(outputPad: number): void {
 		if (this.outputPad !== outputPad) {
 			this.outputPad = outputPad;
-			this.rebuild();
+			if (this.customRenderer) this.rebuild();
+			else this.box.setPaddingX(outputPad);
 		}
 	}
 
+	releaseControls(): void {
+		this.row.revokeGuards();
+	}
+
 	override invalidate(): void {
-		super.invalidate();
+		if (!this.customComponent || !this.row.isFallback) super.invalidate();
 		this.rebuild();
+	}
+
+	readonly [PRESERVES_CHILD_LAYOUT] = true;
+
+	override render(width: number): readonly string[] {
+		if (this.customComponent && this.row.isFallback) this.rebuild();
+		let lines = super.render(width);
+		if (this.customComponent && this.row.isFallback) {
+			this.rebuild();
+			lines = super.render(width);
+		}
+		this.row.isLayoutPending = false;
+		if (!this.row.warningCount) return lines;
+		return [...lines, ...this.row.renderWarnings(width, theme, "customMessageText")];
+	}
+
+	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
+		return this.row.pendingPress(event) ?? super.handleMouse(event);
 	}
 
 	private rebuild(): void {
@@ -77,23 +150,25 @@ export class CustomMessageComponent extends Container {
 		this.removeChild(this.box);
 
 		// Try custom renderer first - it handles its own styling
-		if (this.customRenderer) {
+		const { content } = this.message;
+		if (this.customRenderer && !this.row.isFallback) {
 			try {
 				const component = this.customRenderer(
 					this.message,
 					{ expanded: this._expanded, outputPad: this.outputPad, keyText, keyHint },
 					theme,
 				);
-				if (component) {
-					// Custom renderer provides its own styled component
-					this.customComponent = component;
-					this.addChild(component);
+				this.customComponent = this.row.guardComponent("custom", component);
+				if (this.customComponent) {
+					this.addChild(this.customComponent);
 					return;
 				}
 			} catch {
 				// Fall through to default rendering
 			}
 		}
+
+		this.row.revokeGuards();
 
 		// Default rendering uses our box
 		this.addChild(this.box);
@@ -105,24 +180,14 @@ export class CustomMessageComponent extends Container {
 		this.box.addChild(new Text(label, 0, 0));
 		this.box.addChild(new Spacer(1));
 
-		// Extract text content
-		let text: string;
-		if (typeof this.message.content === "string") {
-			text = this.message.content;
-		} else {
-			text = this.message.content
-				.filter((c): c is TextContent => c.type === "text")
-				.map((c) => c.text)
-				.join("\n");
-		}
-
+		const color = (text: string) => theme.fg("customMessageText", text);
 		this.box.addChild(
 			new Markdown(
-				text,
+				getCustomMessageText(content),
 				0,
 				0,
 				this.markdownTheme,
-				{ color: (text: string) => theme.fg("customMessageText", text) },
+				{ color },
 				{
 					transform: createMarkdownTransform(
 						"custom",
@@ -134,5 +199,24 @@ export class CustomMessageComponent extends Container {
 				},
 			),
 		);
+		if (!this.row.isFallback || typeof content === "string") return;
+		const isInline = this.showImages && getCapabilities().images;
+		for (const block of imagesForDisplay(content)) {
+			if (!isInline || !block.mimeType) {
+				this.box.addChild(new Text(color(getImageIndicator(block)), 0, 0));
+				continue;
+			}
+			const read = readImageForDisplay(block);
+			this.box.addChild(
+				read.kind === "unavailable"
+					? new Text(color(UNAVAILABLE_IMAGE), 0, 0)
+					: new Image(
+							read.data,
+							block.mimeType,
+							{ fallbackColor: color },
+							{ maxWidthCells: this.imageWidthCells },
+						),
+			);
+		}
 	}
 }

@@ -52,7 +52,7 @@ export { Input } from "./components/input.ts";
 export { Loader, type LoaderIndicatorOptions } from "./components/loader.ts";
 export { type DefaultTextStyle, Markdown, type MarkdownOptions, type MarkdownTheme } from "./components/markdown.ts";
 export { MouseRegion, type MouseRegionHandler } from "./components/mouse-region.ts";
-export { PagedDocument, ScrollPage } from "./components/paged-document.ts";
+export { containsTarget as containsRenderedTarget, PagedDocument, ScrollPage } from "./components/paged-document.ts";
 export {
 	ScrollView,
 	type ScrollViewOptions,
@@ -170,6 +170,7 @@ export {
 	Container,
 	CURSOR_MARKER,
 	compositeTuiLine,
+	dispatchMouseEvent,
 	type Focusable,
 	isFocusable,
 	isViewportTUI,
@@ -179,17 +180,22 @@ export {
 	type OverlayMargin,
 	type OverlayOptions,
 	type OverlayUnfocusOptions,
+	ownsKeyboardInput,
+	PRESERVES_CHILD_LAYOUT,
 	renderFakeCursor,
 	type SizeValue,
+	TRANSPARENT_KEYBOARD_GUARD,
 	type TUI,
 	type TuiInputListener,
 	type TuiInputListenerResult,
 	type TuiMode,
 	type TuiMouseButton,
+	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	type TuiMouseEventType,
 	type TuiStopOptions,
+	VERTICAL_REGIONS,
 	type ViewportTUI,
 } from "./tui.ts";
 export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";

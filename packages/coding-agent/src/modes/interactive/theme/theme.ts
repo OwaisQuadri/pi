@@ -1060,7 +1060,7 @@ export function getLanguageFromPath(filePath: string): string | undefined {
 		hcl: "hcl",
 	};
 
-	return extToLang[ext];
+	return Object.hasOwn(extToLang, ext) ? extToLang[ext] : undefined;
 }
 
 export function getMarkdownTheme(): MarkdownTheme {

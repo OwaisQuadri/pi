@@ -184,7 +184,14 @@ describe("InteractiveMode pending user bash output", () => {
 			loadedResourcesContainer: new Container(),
 			chatContainer: new Container(),
 			pendingMessagesContainer,
-			pendingBashComponents,
+			liveRows: new Set(
+				pendingBashComponents.map((component) => ({
+					kind: "bash",
+					component,
+					receipt: { entryId: "recorded" },
+					isPending: true,
+				})),
+			),
 			compactionQueuedMessages: [],
 			session: { getSteeringMessages: () => ["steer"], getFollowUpMessages: () => [] },
 			footer: { invalidate: vi.fn() },
@@ -239,7 +246,7 @@ describe("InteractiveMode pending user bash output", () => {
 
 		expect(fakeThis.pendingMessagesContainer.children).not.toContain(component);
 		expect(fakeThis.chatContainer.children).toEqual([component]);
-		expect(fakeThis.pendingBashComponents).toEqual([]);
+		expect(fakeThis.liveRows.size).toBe(0);
 	});
 });
 

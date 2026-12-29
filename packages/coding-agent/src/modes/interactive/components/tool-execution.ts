@@ -15,7 +15,17 @@ import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../
 /** What this component needs from a tool: how to draw it, without executing it. */
 export type { ToolRenderers };
 
-import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
+import {
+	formatToolCallWithArgs,
+	getTextOutput,
+	getToolOutput,
+	imagesForDisplay,
+	RendererRow,
+	readImageForDisplay,
+	type ToolContent,
+	type ToolRenderResultLike,
+	UNAVAILABLE_IMAGE,
+} from "../../../core/tools/render-utils.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
@@ -38,10 +48,11 @@ export class ToolExecutionComponent extends Container {
 	private selfLines?: { source: readonly string[]; lines: readonly string[] };
 	private callRendererComponent?: Component;
 	private resultRendererComponent?: Component;
-	private rendererState: any = {};
-	private imageComponents: Image[] = [];
+	private readonly rendererState = {};
+	private readonly row = new RendererRow();
+	private imageComponents: (Image | Text)[] = [];
 	/** Inputs of imageComponents, so updateDisplay can reuse images and keep their converted PNG data. */
-	private imageSources: Array<{ data: string; mimeType: string; widthCells: number }> = [];
+	private imageSources: Array<{ data: string; mimeType: string; widthCells: number } | undefined> = [];
 	private imageSpacers: Spacer[] = [];
 	private toolName: string;
 	private toolCallId: string;
@@ -51,7 +62,8 @@ export class ToolExecutionComponent extends Container {
 	private imageWidthCells: number;
 	private outputPad: number;
 	private isPartial = true;
-	private toolDefinition?: ToolRenderers;
+	private readonly toolDefinition?: ToolRenderers;
+	private readonly renderShell: "default" | "self";
 	private ui: TUI;
 	private cwd: string;
 	private executionStarted = false;
@@ -59,7 +71,7 @@ export class ToolExecutionComponent extends Container {
 	/** `updateArgs()` ran since the last display update; the next render applies it. */
 	private argsPending = false;
 	private result?: {
-		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+		content: ToolContent[];
 		isError: boolean;
 		details?: any;
 		durationMs?: number;
@@ -96,8 +108,13 @@ export class ToolExecutionComponent extends Container {
 		this.contentTextRegion = this.createResultRegion(this.contentText);
 		this.selfRenderContainer = new Container();
 
+		try {
+			this.renderShell = toolDefinition?.renderShell ?? "default";
+		} catch {
+			this.renderShell = "default";
+		}
 		if (this.hasRendererDefinition()) {
-			this.addChild(this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox);
+			this.addChild(this.renderShell === "self" ? this.selfRenderContainer : this.contentBox);
 		} else {
 			this.addChild(this.contentTextRegion);
 		}
@@ -105,20 +122,8 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
-	private getCallRenderer(): ToolDefinition<any, any>["renderCall"] | undefined {
-		return this.toolDefinition?.renderCall;
-	}
-
-	private getResultRenderer(): ToolDefinition<any, any>["renderResult"] | undefined {
-		return this.toolDefinition?.renderResult;
-	}
-
 	private hasRendererDefinition(): boolean {
 		return this.toolDefinition !== undefined;
-	}
-
-	private getRenderShell(): "default" | "self" {
-		return this.toolDefinition?.renderShell ?? "default";
 	}
 
 	private getRenderContext(lastComponent: Component | undefined): ToolRenderContext {
@@ -149,15 +154,20 @@ export class ToolExecutionComponent extends Container {
 		return new Text(formatToolCallWithArgs(this.toolName, this.args, theme, this.expanded), 0, 0);
 	}
 
-	private createResultFallback(): Component | undefined {
-		const output = this.getTextOutput();
-		if (!output) {
-			return undefined;
-		}
+	private createResultFallback(content: ToolContent[]): Component | undefined {
+		const output = getToolOutput(content, this.showImages);
+		if (!output.text && !output.indicators.length) return undefined;
 
-		const lines = output.split("\n");
+		const lines = output.text ? output.text.split("\n") : [];
 		const displayLines = this.expanded ? lines : lines.slice(0, FALLBACK_PREVIEW_LINES);
-		const remaining = lines.length - displayLines.length;
+		let ordinaryLines = lines.length;
+		for (const indicator of output.indicators) {
+			if (indicator.kind === "available") ordinaryLines++;
+			if (this.expanded || indicator.kind === "unavailable" || ordinaryLines <= FALLBACK_PREVIEW_LINES) {
+				displayLines.push(indicator.text);
+			}
+		}
+		const remaining = this.expanded ? 0 : Math.max(0, ordinaryLines - FALLBACK_PREVIEW_LINES);
 		let text = displayLines.map((line) => theme.fg("toolOutput", line)).join("\n");
 		if (remaining > 0) {
 			text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
@@ -197,7 +207,7 @@ export class ToolExecutionComponent extends Container {
 
 	updateResult(
 		result: {
-			content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+			content: ToolContent[];
 			details?: any;
 			isError: boolean;
 			/** Execution time of a final result. */
@@ -205,8 +215,21 @@ export class ToolExecutionComponent extends Container {
 		},
 		isPartial = false,
 	): void {
-		this.result = result;
+		const content = this.row.contentForRenderer(result.content);
+		this.result = content === result.content ? result : { ...result, content };
 		this.isPartial = isPartial;
+		this.updateDisplay();
+	}
+
+	get isExpanded(): boolean {
+		return this.expanded;
+	}
+
+	setDisplayOptions(options: Required<ToolExecutionOptions>, expanded: boolean): void {
+		this.showImages = options.showImages;
+		this.imageWidthCells = options.imageWidthCells;
+		this.outputPad = options.outputPad;
+		this.expanded = expanded;
 		this.updateDisplay();
 	}
 
@@ -230,19 +253,39 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
+	releaseControls(): void {
+		this.row.revokeGuards();
+	}
+
+	private get isImageFallbackPending(): boolean {
+		return (
+			this.row.isFallback && (this.callRendererComponent !== undefined || this.resultRendererComponent !== undefined)
+		);
+	}
+
 	override invalidate(): void {
-		super.invalidate();
+		if (!this.isImageFallbackPending) super.invalidate();
 		this.updateDisplay();
 	}
 
 	override render(width: number): readonly string[] {
-		if (this.argsPending) this.updateDisplay();
+		if (this.argsPending || this.isImageFallbackPending) this.updateDisplay();
+		let lines = this.renderOutput(width);
+		if (this.isImageFallbackPending) {
+			this.updateDisplay();
+			lines = this.renderOutput(width);
+		}
+		this.row.isLayoutPending = false;
+		return lines;
+	}
+
+	private renderOutput(width: number): readonly string[] {
 		if (this.hideComponent) {
 			this.selfLines = undefined;
 			return [];
 		}
 
-		if (this.hasRendererDefinition() && this.getRenderShell() === "self") {
+		if (this.renderShell === "self") {
 			const contentLines = this.selfRenderContainer.render(width);
 			this.selfRenderHeight = contentLines.length;
 			if (contentLines.length === 0 && this.imageComponents.length === 0) {
@@ -276,7 +319,9 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
-		if (!this.hasRendererDefinition() || this.getRenderShell() !== "self") return super.handleMouse(event);
+		const pending = this.row.pendingPress(event);
+		if (pending) return pending;
+		if (this.renderShell !== "self") return super.handleMouse(event);
 		if (event.y <= 0 || event.y > this.selfRenderHeight) return undefined;
 		return this.selfRenderContainer.handleMouse({
 			...event,
@@ -293,60 +338,69 @@ export class ToolExecutionComponent extends Container {
 				? (text: string) => theme.bg("toolErrorBg", text)
 				: (text: string) => theme.bg("toolSuccessBg", text);
 
+		const content = this.result?.content;
+		const isInline = content && this.showImages && getCapabilities().images;
 		let hasContent = false;
 		this.hideComponent = false;
 		if (this.hasRendererDefinition()) {
-			const renderContainer = this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox;
+			const renderContainer = this.renderShell === "self" ? this.selfRenderContainer : this.contentBox;
 			if (renderContainer instanceof Box) {
 				renderContainer.setBgFn(bgFn);
 				renderContainer.setPaddingX(this.outputPad);
 			}
 			renderContainer.clear();
 
-			const callRenderer = this.getCallRenderer();
-			if (!callRenderer) {
-				renderContainer.addChild(this.createResultRegion(this.createCallFallback()));
-				hasContent = true;
-			} else {
+			const isFallback = this.row.isFallback;
+			if (!isFallback) {
 				try {
-					const component = callRenderer(this.args, theme, this.getRenderContext(this.callRendererComponent));
-					this.callRendererComponent = component;
-					renderContainer.addChild(this.createResultRegion(component));
-					hasContent = true;
+					const callRenderer = this.toolDefinition?.renderCall;
+					this.callRendererComponent = callRenderer?.(
+						this.args,
+						theme,
+						this.getRenderContext(this.callRendererComponent),
+					);
 				} catch {
 					this.callRendererComponent = undefined;
-					renderContainer.addChild(this.createResultRegion(this.createCallFallback()));
-					hasContent = true;
 				}
 			}
 
-			if (this.result) {
-				const resultRenderer = this.getResultRenderer();
-				if (!resultRenderer) {
-					const component = this.createResultFallback();
-					if (component) {
-						renderContainer.addChild(this.createResultRegion(component));
-						hasContent = true;
-					}
-				} else {
-					try {
-						const component = resultRenderer(
-							{ content: this.result.content as any, details: this.result.details },
-							{ expanded: this.expanded, isPartial: this.isPartial },
-							theme,
-							this.getRenderContext(this.resultRendererComponent),
-						);
-						this.resultRendererComponent = component;
-						renderContainer.addChild(this.createResultRegion(component));
-						hasContent = true;
-					} catch {
-						this.resultRendererComponent = undefined;
-						const component = this.createResultFallback();
-						if (component) {
-							renderContainer.addChild(this.createResultRegion(component));
-							hasContent = true;
-						}
-					}
+			if (content && !isFallback) {
+				this.row.isRenderingResult = true;
+				try {
+					const resultRenderer = this.toolDefinition?.renderResult;
+					this.resultRendererComponent = resultRenderer?.(
+						{ content: content as ToolRenderResultLike<unknown>["content"], details: this.result?.details },
+						{ expanded: this.expanded, isPartial: this.isPartial },
+						theme,
+						this.getRenderContext(this.resultRendererComponent),
+					);
+				} catch {
+					this.resultRendererComponent = undefined;
+				} finally {
+					this.row.isRenderingResult = false;
+				}
+			}
+
+			let call = this.row.guardComponent("call", this.callRendererComponent);
+			let result = this.row.guardComponent("result", this.resultRendererComponent);
+			if (this.row.isFallback) {
+				this.row.revokeGuards();
+				this.callRendererComponent = undefined;
+				this.resultRendererComponent = undefined;
+				call = undefined;
+				result = undefined;
+			}
+			renderContainer.addChild(this.createResultRegion(call ?? this.createCallFallback()));
+			hasContent = true;
+			if (content) {
+				const component = result ?? this.createResultFallback(content);
+				if (component) renderContainer.addChild(this.createResultRegion(component));
+				if (this.row.warningCount && (this.row.isFallback || (result && !isInline))) {
+					const notice: Component = {
+						render: (width) => this.row.renderWarnings(width, theme, "toolOutput"),
+						invalidate: () => {},
+					};
+					renderContainer.addChild(this.createResultRegion(notice));
 				}
 			}
 		} else {
@@ -368,38 +422,44 @@ export class ToolExecutionComponent extends Container {
 		}
 		this.imageSpacers = [];
 
-		if (this.result) {
-			const imageBlocks = this.result.content.filter((c) => c.type === "image");
-			const caps = getCapabilities();
-			for (const img of imageBlocks) {
-				if (caps.images && this.showImages && img.data && img.mimeType) {
-					const spacer = new Spacer(1);
-					this.addChild(spacer);
-					this.imageSpacers.push(spacer);
-					const source = { data: img.data, mimeType: img.mimeType, widthCells: this.imageWidthCells };
-					const index = this.imageComponents.length;
-					const previous = previousSources[index];
-					const imageComponent =
-						previous?.data === source.data &&
-						previous.mimeType === source.mimeType &&
-						previous.widthCells === source.widthCells
-							? previousImages[index]
-							: new Image(
-									source.data,
-									source.mimeType,
-									{ fallbackColor: (s: string) => theme.fg("toolOutput", s) },
-									{ maxWidthCells: source.widthCells },
-								);
-					if (source.mimeType !== "image/png") {
-						ensurePngTranscoder(() => {
-							this.invalidate();
-							this.ui.requestRender();
-						});
-					}
-					this.imageComponents.push(imageComponent);
-					this.imageSources.push(source);
-					this.addChild(imageComponent);
+		if (content && isInline) {
+			for (const img of imagesForDisplay(content)) {
+				if (!img.mimeType) continue;
+				const read = readImageForDisplay(img);
+				if (read.kind === "available" && !read.data) continue;
+				const spacer = new Spacer(1);
+				this.addChild(spacer);
+				this.imageSpacers.push(spacer);
+				if (read.kind === "unavailable") {
+					const indicator = new Text(theme.fg("toolOutput", UNAVAILABLE_IMAGE), 0, 0);
+					this.imageComponents.push(indicator);
+					this.imageSources.push(undefined);
+					this.addChild(indicator);
+					continue;
 				}
+				const source = { data: read.data, mimeType: img.mimeType, widthCells: this.imageWidthCells };
+				const index = this.imageComponents.length;
+				const previous = previousSources[index];
+				const imageComponent =
+					previous?.data === source.data &&
+					previous.mimeType === source.mimeType &&
+					previous.widthCells === source.widthCells
+						? previousImages[index]
+						: new Image(
+								source.data,
+								source.mimeType,
+								{ fallbackColor: (s: string) => theme.fg("toolOutput", s) },
+								{ maxWidthCells: source.widthCells },
+							);
+				if (source.mimeType !== "image/png") {
+					ensurePngTranscoder(() => {
+						this.invalidate();
+						this.ui.requestRender();
+					});
+				}
+				this.imageComponents.push(imageComponent);
+				this.imageSources.push(source);
+				this.addChild(imageComponent);
 			}
 		}
 
@@ -408,17 +468,13 @@ export class ToolExecutionComponent extends Container {
 		}
 	}
 
-	private getTextOutput(): string {
-		return getRenderedTextOutput(this.result, this.showImages);
-	}
-
 	private formatToolExecution(): string {
 		let text = theme.fg("toolTitle", theme.bold(this.toolName));
 		const content = JSON.stringify(this.args, null, 2);
 		if (content) {
 			text += `\n\n${content}`;
 		}
-		const output = this.getTextOutput();
+		const output = getTextOutput(this.result, this.showImages);
 		if (output) {
 			text += `\n${output}`;
 		}

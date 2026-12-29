@@ -7,6 +7,11 @@ import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 describe("InteractiveMode compaction events", () => {
+	const rebuildChatFromMessages: InteractiveMode["rebuildChatFromMessages"] = Reflect.get(
+		InteractiveMode.prototype,
+		"rebuildChatFromMessages",
+	);
+
 	test("uses the compaction cost notice setting for compaction and branch summary costs", () => {
 		const usage: Usage = {
 			input: 10,
@@ -95,22 +100,33 @@ describe("InteractiveMode compaction events", () => {
 
 		renderSessionEntries.call(fakeThis, entries);
 
+		const current = { id: "current", timestamp: "2025-01-02T00:00:00Z" };
+		const previous = { id: "previous", timestamp: "2025-01-01T00:00:00Z" };
 		expect(fakeThis.renderSessionItems).toHaveBeenCalledWith(
 			[
-				expect.objectContaining({ role: "compactionSummary", summary: "current summary" }),
-				{ type: "compaction_cost", kind: "compaction", usage: currentUsage },
-				expect.objectContaining({ role: "compactionSummary", summary: "previous summary" }),
-				{ type: "compaction_cost", kind: "compaction", usage: previousUsage },
+				{
+					...current,
+					kind: "message",
+					item: expect.objectContaining({ role: "compactionSummary", summary: "current summary" }),
+				},
+				{
+					...current,
+					kind: "compaction_cost",
+					item: { type: "compaction_cost", kind: "compaction", usage: currentUsage },
+				},
+				{
+					...previous,
+					kind: "message",
+					item: expect.objectContaining({ role: "compactionSummary", summary: "previous summary" }),
+				},
+				{
+					...previous,
+					kind: "compaction_cost",
+					item: { type: "compaction_cost", kind: "compaction", usage: previousUsage },
+				},
 			],
-			expect.any(Map),
 			{},
 		);
-		const [items, messageMeta] = fakeThis.renderSessionItems.mock.calls[0] as [
-			unknown[],
-			Map<unknown, { id: string; timestamp: string }>,
-		];
-		expect(messageMeta.get(items[0])).toEqual({ id: "current", timestamp: "2025-01-02T00:00:00Z" });
-		expect(messageMeta.get(items[2])).toEqual({ id: "previous", timestamp: "2025-01-01T00:00:00Z" });
 	});
 
 	test("renders retained entries and appends the latest summary cost at the bottom", async () => {
@@ -150,7 +166,10 @@ describe("InteractiveMode compaction events", () => {
 			autoCompactionLoader: undefined,
 			defaultEditor: {},
 			statusContainer: { clear: vi.fn() },
-			chatContainer: { clear: vi.fn() },
+			chatContainer: { children: [], clear: vi.fn() },
+			liveRows: new Set(),
+			rebuildChatFromMessages,
+			pendingTools: new Map(),
 			sessionManager: { buildContextEntries: vi.fn().mockReturnValue([latestCompaction, previousCompaction]) },
 			renderKeptEntriesBelowNotice: vi.fn(),
 			addMessageToChat: vi.fn(),
@@ -188,7 +207,7 @@ describe("InteractiveMode compaction events", () => {
 		});
 
 		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(1);
-		expect(fakeThis.renderKeptEntriesBelowNotice).toHaveBeenCalledWith([previousCompaction], 123);
+		expect(fakeThis.renderKeptEntriesBelowNotice).toHaveBeenCalledWith([previousCompaction], 123, expect.anything());
 		expect(fakeThis.addMessageToChat).toHaveBeenCalledTimes(1);
 		expect(fakeThis.addMessageToChat).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -267,11 +286,11 @@ describe("InteractiveMode compaction events", () => {
 			footer: { invalidate: vi.fn() },
 			programStatus: { handleEvent: vi.fn() },
 			entriesRenderedByBoundaryCompaction: new Set<string>(),
-			chatContainer: { clear: vi.fn() },
-			sessionManager: {
-				buildContextEntries: vi.fn().mockReturnValue([compaction, kept]),
-				getBranch: vi.fn().mockReturnValue([kept, compaction]),
-			},
+			chatContainer: { children: [], clear: vi.fn() },
+			liveRows: new Set(),
+			rebuildChatFromMessages,
+			pendingTools: new Map(),
+			sessionManager: { buildContextEntries: vi.fn().mockReturnValue([compaction, kept]) },
 			renderKeptEntriesBelowNotice: vi.fn(),
 			renderSessionEntries: vi.fn(),
 			addMessageToChat: vi.fn(),
@@ -286,7 +305,7 @@ describe("InteractiveMode compaction events", () => {
 		await handleEvent.call(fakeThis, { type: "entry_appended", entry: compaction });
 
 		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(1);
-		expect(fakeThis.renderKeptEntriesBelowNotice).toHaveBeenCalledWith([kept], 456);
+		expect(fakeThis.renderKeptEntriesBelowNotice).toHaveBeenCalledWith([kept], 456, expect.anything());
 		expect(fakeThis.addMessageToChat).toHaveBeenCalledWith(
 			expect.objectContaining({ role: "compactionSummary", tokensBefore: 456 }),
 		);
