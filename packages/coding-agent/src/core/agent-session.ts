@@ -15,6 +15,7 @@
 
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { types } from "node:util";
 import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
@@ -123,6 +124,7 @@ import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
+import { sessionImageReader } from "./session-image.ts";
 import {
 	type BranchSummaryEntry,
 	type CompactionEntry,
@@ -254,6 +256,73 @@ export type AgentSessionEvent =
 /** Listener function for agent session events */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
 
+const messageReplacements = new WeakSet<MessageEndEvent>();
+
+function snapshotUserMessage(message: UserMessage): (current: UserMessage) => boolean {
+	const text = contentText(message.content, "");
+	return (current) => {
+		const currentText = contentText(current.content, "");
+		if (text === currentText) return true;
+		const skill = parseSkillBlock(text);
+		if (!skill) return false;
+		const currentSkill = parseSkillBlock(currentText);
+		return (
+			currentSkill !== null &&
+			skill.name === currentSkill.name &&
+			skill.content === currentSkill.content &&
+			skill.userMessage === currentSkill.userMessage
+		);
+	};
+}
+
+function snapshotCustomMessage(message: CustomMessage): ((current: CustomMessage) => boolean) | undefined {
+	if (types.isProxy(message) || !Object.getOwnPropertyDescriptor(message, "display")?.value) return undefined;
+	const snapshot: unknown[] = [];
+	const isSupported = visitCustomMessage(message, (value) => {
+		snapshot.push(value);
+		return true;
+	});
+	if (!isSupported) return undefined;
+	return (current) => {
+		let index = 0;
+		return visitCustomMessage(current, (value) => Object.is(snapshot[index++], value)) && index === snapshot.length;
+	};
+}
+
+const objectReference = Symbol("objectReference");
+
+function visitCustomMessage(message: CustomMessage, visit: (value: unknown) => boolean): boolean {
+	const objects = new Map<object, number>([[message, 0]]);
+	for (const source of objects.keys()) {
+		if (types.isProxy(source)) return false;
+		const prototype: unknown = Object.getPrototypeOf(source);
+		if (prototype !== Object.prototype && prototype !== Array.prototype && prototype !== null) return false;
+		const keys = Reflect.ownKeys(source);
+		if (!visit(prototype) || !visit(Array.isArray(source)) || !visit(keys.length)) return false;
+		for (const key of keys) {
+			if (!visit(key)) return false;
+			const field = Object.getOwnPropertyDescriptor(source, key);
+			if (!field) return false;
+			if (!Object.hasOwn(field, "value")) {
+				const image = key === "data" ? sessionImageReader(source, field) : undefined;
+				if (image?.kind !== "snapshot" || !visit(image.read)) return false;
+				continue;
+			}
+			const value: unknown = field.value;
+			if (typeof value === "function") return false;
+			if (value !== null && typeof value === "object") {
+				if (!objects.has(value)) objects.set(value, objects.size);
+				if (!visit(objectReference) || !visit(objects.get(value))) return false;
+			} else if (!visit(value)) return false;
+		}
+	}
+	return true;
+}
+
+export function isMessageReplacement(event: MessageEndEvent): boolean {
+	return messageReplacements.has(event);
+}
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -321,6 +390,10 @@ export interface ExtensionBindings {
 	abortHandler?: () => void;
 	shutdownHandler?: ShutdownHandler;
 	onError?: ExtensionErrorListener;
+}
+
+export interface BashRecordingReceipt {
+	entryId?: string;
 }
 
 export type QueuedInputDisposition = "handled" | "queued";
@@ -475,7 +548,7 @@ export class AgentSession {
 
 	// Bash execution state
 	private readonly _bashAbortControllers = new Set<AbortController>();
-	private _pendingBashMessages: BashExecutionMessage[] = [];
+	private _pendingBashMessages: { message: BashExecutionMessage; receipt?: BashRecordingReceipt }[] = [];
 
 	// Extension system
 	private _extensionRunner!: ExtensionRunner;
@@ -1333,8 +1406,12 @@ export class AgentSession {
 		return false;
 	}
 
+	getRecordedEntryId(message: AgentMessage): string | undefined {
+		return this._entryIdsByMessage.get(message);
+	}
+
 	private _findPersistedMessageEntryId(message: AgentMessage): string | undefined {
-		const mapped = this._entryIdsByMessage.get(message);
+		const mapped = this.getRecordedEntryId(message);
 		if (mapped) return mapped;
 		for (const entry of [...this.sessionManager.getBranch()].reverse()) {
 			if (entry.type === "message" && entry.message === message) return entry.id;
@@ -1456,6 +1533,14 @@ export class AgentSession {
 				type: "message_end",
 				message: event.message,
 			};
+			const matchesUserMessage =
+				event.message.role === "user" && this._extensionRunner.hasHandlers("message_end")
+					? snapshotUserMessage(event.message)
+					: undefined;
+			const matchesCustomMessage =
+				event.message.role === "custom" && this._extensionRunner.hasHandlers("message_end")
+					? snapshotCustomMessage(event.message)
+					: undefined;
 			const replacement = await this._extensionRunner.emitMessageEnd(extensionEvent);
 			if (replacement) {
 				// Untyped extension handlers can return messages with null/missing content;
@@ -1469,6 +1554,13 @@ export class AgentSession {
 						? ({ ...replacement, content: [] } as AgentMessage)
 						: replacement;
 				this._replaceMessageInPlace(event.message, normalized);
+				const changed =
+					normalized.role === "user"
+						? !matchesUserMessage?.(normalized)
+						: normalized.role === "custom"
+							? !matchesCustomMessage?.(normalized)
+							: normalized !== event.message;
+				if (changed) messageReplacements.add(event);
 			}
 		} else if (event.type === "tool_execution_start") {
 			const extensionEvent: ToolExecutionStartEvent = {
@@ -2616,12 +2708,13 @@ export class AgentSession {
 	}
 
 	private _appendCustomMessage(appMessage: CustomMessage): void {
-		this.sessionManager.appendCustomMessageEntry(
+		const entryId = this.sessionManager.appendCustomMessageEntry(
 			appMessage.customType,
 			appMessage.content,
 			appMessage.display,
 			appMessage.details,
 		);
+		this._entryIdsByMessage.set(appMessage, entryId);
 		this._refreshFinalizedContext();
 		this._emit({ type: "message_start", message: appMessage });
 		this._emit({ type: "message_end", message: appMessage });
@@ -4124,7 +4217,12 @@ export class AgentSession {
 	async executeBash(
 		command: string,
 		onChunk?: (chunk: string) => void,
-		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
+		options?: {
+			excludeFromContext?: boolean;
+			id?: string;
+			operations?: BashOperations;
+			receipt?: BashRecordingReceipt;
+		},
 	): Promise<BashResult> {
 		const abortController = new AbortController();
 		this._bashAbortControllers.add(abortController);
@@ -4159,7 +4257,11 @@ export class AgentSession {
 	 * Record a bash execution result in session history.
 	 * Used by executeBash and by extensions that handle bash execution themselves.
 	 */
-	recordBashResult(command: string, result: BashResult, options?: { excludeFromContext?: boolean }): void {
+	recordBashResult(
+		command: string,
+		result: BashResult,
+		options?: { excludeFromContext?: boolean; receipt?: BashRecordingReceipt },
+	): void {
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
 			command,
@@ -4175,12 +4277,16 @@ export class AgentSession {
 
 		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering
 		if (this.isStreaming) {
-			// Queue for later - will be flushed on agent_end
-			this._pendingBashMessages.push(bashMessage);
+			this._pendingBashMessages.push({ message: bashMessage, receipt: options?.receipt });
 		} else {
-			this.sessionManager.appendMessage(bashMessage);
+			this._appendBashMessage(bashMessage, options?.receipt);
 			this._refreshFinalizedContext();
 		}
+	}
+
+	private _appendBashMessage(message: BashExecutionMessage, receipt?: BashRecordingReceipt): void {
+		const entryId = this.sessionManager.appendMessage(message);
+		if (receipt) receipt.entryId = entryId;
 	}
 
 	/**
@@ -4209,8 +4315,8 @@ export class AgentSession {
 	private _flushPendingBashMessages(): void {
 		if (this._pendingBashMessages.length === 0) return;
 
-		for (const bashMessage of this._pendingBashMessages) {
-			this.sessionManager.appendMessage(bashMessage);
+		for (const { message, receipt } of this._pendingBashMessages) {
+			this._appendBashMessage(message, receipt);
 		}
 		this._pendingBashMessages = [];
 		this._refreshFinalizedContext();

@@ -18,6 +18,8 @@ Geometry tells Pi where children appear. A wrapper can change their color withou
 
 Before sending a key, drag or mouse release to the input owner, Pi checks the entire path of wrappers that display the control. A wrapper can copy or restyle the lines without changing the owner. If a wrapper replaces the control, the old control receives no more input. There is one limit. When a wrapper still renders the old control but returns separate lines with the same text, Pi cannot tell those lines from a copy, so the old control keeps the input.
 
+In an extension preview, Pi uses the rendered child for selection and separate controls for input. It takes the child’s identity and Markdown layout from the same render. If a preview removes `first` and leaves `f i r s t` in its place, Pi cancels the selection instead of copying the other child. If a quote wraps, the new border is not part of the selected word.
+
 ## Consequences
 
 Two identical prompts remain distinct. If an item disappears, Pi cancels any jump or selection that depends on it. Only the reading position can move to a neighbor.

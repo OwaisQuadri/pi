@@ -3,6 +3,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
+import type { BashRecordingReceipt } from "../../src/core/agent-session.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
@@ -90,19 +91,26 @@ describe("AgentSession bash and persistence characterization", () => {
 
 		const firstPrompt = harness.session.prompt("start");
 		await sawToolStart;
-		harness.session.recordBashResult("echo hi", {
-			output: "hi",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-		});
+		const receipt: BashRecordingReceipt = {};
+		harness.session.recordBashResult(
+			"echo hi",
+			{
+				output: "hi",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+			},
+			{ receipt },
+		);
 
+		expect(receipt.entryId).toBeUndefined();
 		expect(harness.session.hasPendingBashMessages).toBe(true);
 		expect(harness.session.messages.some((message) => message.role === "bashExecution")).toBe(false);
 
 		releaseToolExecution?.();
 		await firstPrompt;
 
+		expect(receipt.entryId).toBe(harness.sessionManager.getLeafId());
 		expect(harness.session.hasPendingBashMessages).toBe(false);
 		expect(harness.session.messages.some((message) => message.role === "bashExecution")).toBe(true);
 
@@ -301,8 +309,10 @@ describe("AgentSession bash and persistence characterization", () => {
 			},
 		};
 
-		const result = await harness.session.executeBash("custom", undefined, { operations });
+		const receipt: BashRecordingReceipt = {};
+		const result = await harness.session.executeBash("custom", undefined, { operations, receipt });
 
+		expect(receipt.entryId).toBe(harness.sessionManager.getLeafId());
 		expect(result.output).toContain("hello from custom ops");
 		expect(harness.session.messages[harness.session.messages.length - 1]?.role).toBe("bashExecution");
 	});

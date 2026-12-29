@@ -6,6 +6,7 @@
  * definition, so the tool's public shape is unchanged.
  */
 
+import type { ToolCall } from "@earendil-works/pi-ai/compat";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { keyHint } from "../../../modes/interactive/components/keybinding-hints.ts";
 import {
@@ -14,8 +15,14 @@ import {
 	highlightCode,
 	type Theme,
 } from "../../../modes/interactive/theme/theme.ts";
-import type { ToolDefinition, ToolRenderResultOptions } from "../../extensions/types.ts";
+import { supportsLanguage } from "../../../utils/syntax-highlight.ts";
+import type { ToolDefinition, ToolRenderers, ToolRenderResultOptions } from "../../extensions/types.ts";
 import { normalizeDisplayText, renderToolPath, replaceTabs, str } from "../render-utils.ts";
+
+type WritePreviewHistory = {
+	call: ToolCall;
+	fallbacks: WeakSet<ToolCall>;
+};
 
 type WriteHighlightCache = {
 	rawPath: string | null;
@@ -51,30 +58,24 @@ function refreshWriteHighlightPrefix(cache: WriteHighlightCache, highlighter: Co
 			prefixHighlighted[i] ?? highlightSingleLine(cache.normalizedLines[i] ?? "", cache.lang);
 	}
 }
-function rebuildWriteHighlightCacheFull(rawPath: string | null, fileContent: string): WriteHighlightCache | undefined {
-	const lang = rawPath ? getLanguageFromPath(rawPath) : undefined;
-	if (!lang) return undefined;
-	const displayContent = normalizeDisplayText(fileContent);
-	const normalized = replaceTabs(displayContent);
-	return {
-		rawPath,
-		lang,
-		rawContent: fileContent,
-		normalizedLines: normalized.split("\n"),
-		highlightedLines: highlightCode(normalized, lang),
-	};
-}
 function updateWriteHighlightCacheIncremental(
-	cache: WriteHighlightCache | undefined,
+	component: WriteCallRenderComponent,
 	rawPath: string | null,
 	fileContent: string,
-	highlighter: CodeHighlighter,
+	history?: WritePreviewHistory,
 ): WriteHighlightCache | undefined {
 	const lang = rawPath ? getLanguageFromPath(rawPath) : undefined;
 	if (!lang) return undefined;
-	if (!cache) return rebuildWriteHighlightCacheFull(rawPath, fileContent);
-	if (cache.lang !== lang || cache.rawPath !== rawPath || !fileContent.startsWith(cache.rawContent)) {
-		return rebuildWriteHighlightCacheFull(rawPath, fileContent);
+	const cache = component.cache;
+	if (!cache || cache.lang !== lang || cache.rawPath !== rawPath || !fileContent.startsWith(cache.rawContent)) {
+		const normalized = replaceTabs(normalizeDisplayText(fileContent));
+		return {
+			rawPath,
+			lang,
+			rawContent: fileContent,
+			normalizedLines: normalized.split("\n"),
+			highlightedLines: highlightCode(normalized, history?.fallbacks.has(history.call) ? undefined : lang),
+		};
 	}
 	if (fileContent.length === cache.rawContent.length) return cache;
 
@@ -95,7 +96,7 @@ function updateWriteHighlightCacheIncremental(
 		cache.normalizedLines.push(segments[i]);
 		cache.highlightedLines.push(highlightSingleLine(segments[i], cache.lang));
 	}
-	refreshWriteHighlightPrefix(cache, highlighter);
+	refreshWriteHighlightPrefix(cache, component.highlighter);
 	return cache;
 }
 function trimTrailingEmptyLines(lines: readonly string[]): string[] {
@@ -155,8 +156,36 @@ function formatWriteResult(
 	return `\n${theme.fg("error", output)}`;
 }
 
-export const writeRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> = {
-	renderCall(args, theme, context) {
+export function prepareHistoryWrite(call: ToolCall, fallbacks: WeakSet<ToolCall>): void {
+	if (call.name !== "write") return;
+	const rawPath = str(call.arguments?.file_path ?? call.arguments?.path);
+	const lang = rawPath ? getLanguageFromPath(rawPath) : undefined;
+	if (lang && !supportsLanguage(lang)) fallbacks.add(call);
+}
+
+export function historyWriteRenderers(
+	call: ToolCall,
+	renderers: ToolRenderers | undefined,
+	fallbacks: WeakSet<ToolCall>,
+): ToolRenderers | undefined {
+	if (!renderers) return undefined;
+	const historyCall = createWriteCallRenderer({ call, fallbacks });
+	return {
+		get renderShell() {
+			return renderers.renderShell;
+		},
+		get renderCall() {
+			const renderer = renderers.renderCall;
+			return renderer === writeRenderers.renderCall ? historyCall : renderer;
+		},
+		get renderResult() {
+			return renderers.renderResult;
+		},
+	};
+}
+
+function createWriteCallRenderer(history?: WritePreviewHistory): ToolRenderers["renderCall"] {
+	return (args, theme, context) => {
 		const renderArgs = args as { path?: string; file_path?: string; content?: string } | undefined;
 		const rawPath = str(renderArgs?.file_path ?? renderArgs?.path);
 		const fileContent = str(renderArgs?.content);
@@ -164,7 +193,7 @@ export const writeRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rend
 			(context.lastComponent as WriteCallRenderComponent | undefined) ?? new WriteCallRenderComponent();
 		component.cache =
 			fileContent !== null && !context.argsComplete
-				? updateWriteHighlightCacheIncremental(component.cache, rawPath, fileContent, component.highlighter)
+				? updateWriteHighlightCacheIncremental(component, rawPath, fileContent, history)
 				: undefined;
 		component.setText(
 			formatWriteCall(
@@ -177,7 +206,11 @@ export const writeRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rend
 			),
 		);
 		return component;
-	},
+	};
+}
+
+export const writeRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> = {
+	renderCall: createWriteCallRenderer(),
 	renderResult(result, _options, theme, context) {
 		const output = formatWriteResult({ ...result, isError: context.isError }, theme);
 		if (!output) {
