@@ -269,6 +269,16 @@ it("pagedDocument_endAfterPendingPrompt_matchesOrdinaryScrollOnAppend", () => {
 	}
 });
 
+it("pagedDocument_nextPromptAtEndThenAppendBeforePaint_keepsFollowing", () => {
+	const { body, view } = transcript([["a", "b", "prompt"]]);
+	const paint = () => renderLayoutFrame(view, 12, 2, () => {}).lines.map((line) => line.trimEnd());
+	assert.deepEqual(paint(), ["b", "prompt"]);
+	view.scrollToMatchingPageRow(1, /prompt/);
+	body.addChild(new Text("x\ny", 0, 0));
+	assert.deepEqual(paint(), ["x", "y"]);
+	assert.equal(view.isFollowingEnd, true);
+});
+
 it("pagedDocument_scrollbarBottom_reachesTheMeasuredEndWithoutFollowing", () => {
 	const { document, created } = transcript(
 		Array.from({ length: 3 }, (_, page) => Array.from({ length: 40 }, (_, row) => `row ${40 * page + row}`)),
@@ -1660,6 +1670,239 @@ for (const wrapped of ["Left", "Right"] as const) {
 	}
 }
 
+function startSourceSelection(source: Component, width: number, height: number) {
+	const transcript = selectionTranscript(reflowGroups, width);
+	const { tui, terminal, view, body, copied } = transcript;
+	tui.flash = () => {};
+	terminal.resize(width, height);
+	const page = new ScrollPage(height, () => {
+		const content = new Container();
+		content.addChild(source);
+		return content;
+	});
+	body.children.unshift(page);
+	tui.start();
+	tui.renderNow();
+	view.scrollToStart();
+	tui.renderNow();
+	return {
+		...transcript,
+		page,
+		press: (cell: string) => terminal.sendInput(`\x1b[<0;${cell}M`),
+		dragAndRelease: (cell: string) => {
+			terminal.sendInput(`\x1b[<32;${cell}M`);
+			terminal.sendInput(`\x1b[<0;${cell}m`);
+			tui.renderNow();
+		},
+		copy: async () => {
+			assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+			return copied();
+		},
+		highlighted: () =>
+			tui
+				.getScreenLines()
+				.map((line) => highlightedSpans(line).join("").trimEnd())
+				.join("\n")
+				.trim(),
+	};
+}
+
+const wrappedTableText = "| A | B |\n| --- | --- |\n| alpha beta | XY |\n\nafter";
+const besideX = (align: "start" | "center" | "end") => () =>
+	new HStack(
+		[
+			{ component: new Text("X", 0, 0), basis: 3 },
+			{ component: new Text("alpha beta gamma", 0, 0), basis: 0, grow: 1 },
+		],
+		{ align },
+	);
+
+for (const fixture of [
+	{
+		scenario: "continuationDividers",
+		width: 14,
+		resized: 20,
+		height: 8,
+		start: "3;4",
+		end: "14;5",
+		expected: "alpha │ XY │\n│ beta  │    │",
+		reflowed: "alpha │ XY │\nbeta",
+		reflowedHighlight: "alphabeta │ XY │",
+		create: () => createWrappedTwoColumnTable(),
+	},
+	{
+		scenario: "continuationLeftBorder",
+		width: 14,
+		resized: 20,
+		height: 8,
+		start: "3;4",
+		end: "1;5",
+		expected: "alpha │ XY │\n│",
+		reflowed: "alpha │ XY │",
+		create: () => createWrappedTwoColumnTable(),
+	},
+	{
+		scenario: "fromQuoteBar",
+		width: 7,
+		resized: 20,
+		height: 3,
+		start: "1;2",
+		end: "7;2",
+		expected: "│ fghij",
+		reflowed: "fghij",
+		create: wrappedQuote.create,
+	},
+	{
+		scenario: "toQuoteBar",
+		width: 7,
+		resized: 20,
+		height: 3,
+		start: "3;1",
+		end: "1;2",
+		expected: "abcde\n│",
+		reflowed: "abcde",
+		create: wrappedQuote.create,
+	},
+	{
+		scenario: "narrowedRule",
+		width: 20,
+		resized: 10,
+		height: 6,
+		start: "1;1",
+		end: "20;3",
+		expected: `para\n\n${"─".repeat(20)}`,
+		reflowed: `para\n\n${"─".repeat(10)}`,
+		create: () => new Markdown("para\n\n---\n\nafter", 0, 0, defaultMarkdownTheme),
+	},
+	{
+		scenario: "marginBelowStartAlignedColumn",
+		width: 8,
+		resized: 20,
+		height: 3,
+		start: "1;2",
+		end: "7;2",
+		expected: "   beta",
+		reflowed: "beta",
+		create: besideX("start"),
+	},
+	{
+		scenario: "marginBelowCenteredColumn",
+		width: 8,
+		resized: 20,
+		height: 3,
+		start: "1;3",
+		end: "8;3",
+		expected: "   gamma",
+		reflowed: "gamma",
+		create: besideX("center"),
+	},
+	{
+		scenario: "marginAboveEndAlignedColumn",
+		width: 8,
+		resized: 20,
+		height: 3,
+		start: "1;1",
+		end: "8;1",
+		expected: "   alpha",
+		reflowed: "alpha",
+		create: besideX("end"),
+	},
+]) {
+	for (const state of ["Mounted", "Evicted"] as const) {
+		for (const drag of ["forward", "reverse"] as const) {
+			it(`pagedDocument_${drag}${fixture.scenario}ResizedWhile${state}_keepsSelectedSource`, async () => {
+				const { width, resized, height, start, end, expected, reflowed, reflowedHighlight, create } = fixture;
+				const { tui, terminal, view, page, press, dragAndRelease, copy, highlighted } = startSourceSelection(
+					create(),
+					width,
+					height,
+				);
+				try {
+					press(drag === "forward" ? start : end);
+					dragAndRelease(drag === "forward" ? end : start);
+					assert.equal(await copy(), expected);
+					assert.equal(highlighted(), expected.trim());
+					if (state === "Evicted") {
+						view.scrollToEnd();
+						tui.renderNow();
+					}
+					assert.equal(page.isMounted, state === "Mounted");
+					terminal.resize(resized, height);
+					tui.renderNow();
+					assert.equal(await copy(), reflowed);
+					assert.equal(page.isMounted, state === "Mounted");
+					if (state === "Evicted") {
+						view.scrollToStart();
+						tui.renderNow();
+					}
+					assert.equal(highlighted(), reflowedHighlight ?? reflowed);
+					terminal.resize(width, height);
+					tui.renderNow();
+					assert.equal(await copy(), expected);
+					assert.equal(highlighted(), expected.trim());
+				} finally {
+					tui.stop({ preserveScreen: true });
+				}
+			});
+		}
+	}
+}
+
+for (const { drag, to, expected } of [
+	{ drag: "Up", to: "3;4", expected: "alpha │ XY │\n│ beta  │    │" },
+	{ drag: "Down", to: "5;8", expected: "│\n└───────┴────┘\n\nafter" },
+]) {
+	it(`pagedDocument_drag${drag}FromContinuationBorderAfterAppend_keepsPressedLine`, async () => {
+		const markdown = new Markdown(wrappedTableText, 0, 0, defaultMarkdownTheme);
+		const { tui, press, dragAndRelease, copy, highlighted } = startSourceSelection(markdown, 14, 8);
+		try {
+			press("14;5");
+			markdown.setText(`${wrappedTableText}\n\nmore`);
+			tui.renderNow();
+			dragAndRelease(to);
+			assert.equal(await copy(), expected);
+			assert.equal(highlighted(), expected);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+}
+
+it("pagedDocument_continuationTextRemoved_cancelsSelectionEndingOnBorder", async () => {
+	const markdown = new Markdown(wrappedTableText, 0, 0, defaultMarkdownTheme);
+	const { tui, press, dragAndRelease, copy } = startSourceSelection(markdown, 14, 8);
+	try {
+		press("3;4");
+		dragAndRelease("14;5");
+		assert.match(await copy(), /beta/);
+		markdown.setText(wrappedTableText.replace(" beta", ""));
+		tui.renderNow();
+		assert.equal(tui.hasActiveSelection(), false);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+for (const [drag, from, to] of [
+	["forward", "5;4", "6;12"],
+	["reverse", "6;12", "5;4"],
+]) {
+	it(`pagedDocument_${drag}DragFromWrappedQuotedTable_copiesHighlightedText`, async () => {
+		const text = "> | H |\n> | --- |\n> | aa bb cc |\n>\n> > ok\n>\n> plain tail";
+		const markdown = new Markdown(text, 0, 0, defaultMarkdownTheme);
+		const { tui, press, dragAndRelease, copy, highlighted } = startSourceSelection(markdown, 8, 12);
+		try {
+			press(from);
+			dragAndRelease(to);
+			const copied = await copy();
+			assert.deepEqual(copied.split("\n").slice(-4), ["ok", "", "plain", "tail"]);
+			assert.equal(highlighted(), copied);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+}
+
 it("pagedDocument_middleColumnReplaced_doesNotSelectItsReplacement", async () => {
 	const { tui, terminal, body, copied } = selectionTranscript([]);
 	const left = new Text("A", 0, 0);
@@ -2176,6 +2419,74 @@ it("pagedDocument_horizontalPredecessorLeafReplacedBeforeScroll_doesNotCopyIdent
 
 it("pagedDocument_successorChildRemovedBeforeScroll_doesNotCopySpacedSuccessor", () => {
 	return assertSelectionAfterEviction("removedSuccessor");
+});
+
+async function assertRebuiltRowSelection(
+	source: "ordinary" | "keyedPage" | "unkeyedPage",
+	state: "Mounted" | "Evicted",
+	change: "removed" | "unchanged" | "extended",
+) {
+	const { tui, terminal, view, body, document, copied } = selectionTranscript(undefined, 10);
+	let texts = ["first second", "f i r s t"];
+	const createRow = () => {
+		const row = new Container();
+		for (const text of texts) row.addChild(new Text(text, 0, 0));
+		return row;
+	};
+	const createSource = () => {
+		if (source === "ordinary") return createRow();
+		const page = new ScrollPage(3, () => {
+			const root = new Container();
+			root.addChild(createRow());
+			return root;
+		});
+		if (source === "keyedPage") page.getItemKey = (index) => (index === 0 ? "row" : undefined);
+		return page;
+	};
+	if (source === "ordinary") document.getItemKey = (child) => (child === body.children[0] ? "row" : undefined);
+	const original = createSource();
+	body.children.unshift(original);
+	tui.start();
+	try {
+		tui.renderNow();
+		view.scrollToStart();
+		tui.renderNow();
+		selectFirstRow(terminal, tui);
+		if (state === "Evicted") {
+			view.scrollToEnd();
+			tui.renderNow();
+			assert.ok(original instanceof ScrollPage);
+			assert.equal(original.isMounted, false);
+		}
+		if (change === "removed") texts = ["f i r s t"];
+		if (change === "extended") texts = ["first second third", "f i r s t"];
+		if (state === "Mounted") body.children[0] = createSource();
+		if (change !== "removed") terminal.resize(20, 3);
+		tui.renderNow();
+		assert.equal(await tui.copyActiveSelectionToClipboard(), change !== "removed");
+		assert.equal(copied(), change === "removed" ? "" : "first");
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+}
+
+for (const [source, state] of [
+	["ordinary", "Mounted"],
+	["keyedPage", "Mounted"],
+	["keyedPage", "Evicted"],
+	["unkeyedPage", "Evicted"],
+] as const) {
+	it(`pagedDocument_${source}RowLosesSelectedChildWhile${state}_doesNotCopySpacedSuccessor`, () => {
+		return assertRebuiltRowSelection(source, state, "removed");
+	});
+
+	it(`pagedDocument_${source}RowRebuiltWiderWhile${state}_keepsSelection`, () => {
+		return assertRebuiltRowSelection(source, state, "unchanged");
+	});
+}
+
+it("pagedDocument_keyedPageRowExtendedWhileEvicted_keepsSelection", () => {
+	return assertRebuiltRowSelection("keyedPage", "Evicted", "extended");
 });
 
 for (const host of ["box", "paddedBox", "mouseRegion"]) {
@@ -3229,6 +3540,140 @@ it("pagedDocument_controlRemovedDuringPress_rejectsKeysAndCapturedMouse", () => 
 
 it("pagedDocument_stackSiblingRemovedBeforePaint_keepsFocusAndCapturedMouse", () => {
 	assertStackControlAfterRemoval("sibling");
+});
+
+for (const scenario of ["titleAndBox", "twoBoxes", "2IdenticalBoxes", "restyledMouseRegion"] as const) {
+	it(`pagedDocument_${scenario}InPrivateDelegate_routesInputOnlyWhileVisible`, () => {
+		const { tui, terminal, body } = selectionTranscript([]);
+		const events: string[] = [];
+		const control = {
+			render: () => ["control"],
+			invalidate() {},
+			handleInput: (key: string) => events.push(key),
+			handleMouse(event: TuiMouseEvent) {
+				events.push(event.type);
+				return { handled: true, focus: event.type === "press", capture: event.type === "press" };
+			},
+		};
+		const box = new Box(0, 0);
+		box.addChild(control);
+		const other = new Box(0, 0);
+		other.addChild(new Text(scenario === "2IdenticalBoxes" ? "control" : "other", 0, 0));
+		const host = scenario === "restyledMouseRegion" ? new MouseRegion(box, () => undefined) : box;
+		const above = {
+			titleAndBox: [new Text("title", 0, 0)],
+			twoBoxes: [other],
+			"2IdenticalBoxes": [other],
+			restyledMouseRegion: [],
+		}[scenario];
+		let shown: Component = host;
+		const delegate = {
+			render(width: number) {
+				const lines = [...above, shown].flatMap((part) => part.render(width));
+				return scenario === "restyledMouseRegion" ? privateOutput(lines, "restyled") : lines;
+			},
+			invalidate() {},
+			handleMouse: (event: TuiMouseEvent) =>
+				host.handleMouse({ ...event, y: event.y - above.length, height: event.height - above.length }),
+		};
+		body.addChild(
+			new ScrollPage(2, () => {
+				const content = new Container();
+				content.addChild(delegate);
+				return content;
+			}),
+		);
+		tui.start();
+		try {
+			tui.renderNow();
+			terminal.sendInput(`\x1b[<0;1;${above.length + 1}M`);
+			assert.equal(tui.getFocusedComponent(), control);
+			tui.renderNow();
+			terminal.sendInput("a");
+			terminal.sendInput("\x1b[<32;2;3M");
+			assert.deepEqual(events, ["press", "a", "drag"]);
+			shown = new Text("replacement", 0, 0);
+			tui.renderNow();
+			terminal.sendInput("b");
+			terminal.sendInput("\x1b[<0;2;3m");
+			assert.equal(tui.getFocusedComponent(), null);
+			assert.deepEqual(events, ["press", "a", "drag"]);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+}
+
+it("pagedDocument_inputToggledTwiceBeforePaint_acceptsFocusEachTime", () => {
+	const { tui, terminal, body } = selectionTranscript([]);
+	const content = new Container();
+	const button = new Text("button", 0, 0);
+	const input = new Input();
+	const show = (component: Component) => {
+		content.clear();
+		content.addChild(component);
+	};
+	show(button);
+	body.addChild(new ScrollPage(1, () => content));
+	tui.start();
+	try {
+		tui.renderNow();
+		for (let i = 0; i < 2; i++) {
+			show(input);
+			tui.setFocus(input);
+			assert.equal(tui.getFocusedComponent(), input);
+			terminal.sendInput("a");
+			tui.renderNow();
+			show(button);
+			tui.setFocus(null);
+			tui.renderNow();
+		}
+		assert.equal(input.getValue(), "aa");
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+it("pagedDocument_evictedControlMovedToDock_acceptsFocusBeforePaintUntilZeroHeight", () => {
+	const { body, view, terminal, tui } = selectionTranscript();
+	const received: string[] = [];
+	let lines = ["control"];
+	const control = {
+		render: () => lines,
+		invalidate() {},
+		handleInput: (key: string) => received.push(key),
+	};
+	const page = new ScrollPage(1, () => new VStack([control]));
+	body.addChild(page);
+	const dock = new Container();
+	dock.addChild(new Text("dock", 0, 0));
+	tui.setLayoutRoot(
+		new VStack([
+			{ component: view, basis: 2 },
+			{ component: dock, basis: 1 },
+		]),
+	);
+	tui.start();
+	try {
+		tui.renderNow();
+		view.scrollToStart();
+		tui.renderNow();
+		assert.equal(page.isMounted, false);
+		body.removeChild(page);
+		dock.clear();
+		dock.addChild(control);
+		tui.setFocus(control);
+		assert.equal(tui.getFocusedComponent(), control);
+		terminal.sendInput("a");
+		assert.deepEqual(received, ["a"]);
+		lines = [];
+		tui.renderNow();
+		terminal.sendInput("b");
+		assert.equal(tui.getFocusedComponent(), null);
+		assert.deepEqual(received, ["a"]);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
 });
 
 it("pagedDocument_dragCaptureBeforeEviction_rejectsDetachedRelease", () => {
