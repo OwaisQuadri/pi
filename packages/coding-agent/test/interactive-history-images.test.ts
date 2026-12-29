@@ -4,6 +4,7 @@ import {
 	type Component,
 	Container,
 	getKeybindings,
+	Input,
 	MouseRegion,
 	PagedDocument,
 	resetCapabilitiesCache,
@@ -249,6 +250,71 @@ function checkPrivateContainer(scenario: "delegate" | "replaceDelegate") {
 	expect(events).toEqual([]);
 }
 
+function renderPrivatePreview(activeHost: () => Box | VStack, outer?: Container) {
+	const delegate: Component = {
+		render: (width) => activeHost().render(width),
+		invalidate: () => activeHost().invalidate(),
+		handleMouse: (event) => activeHost().handleMouse(event),
+	};
+	outer?.addChild(delegate);
+	const { ui, terminal } = renderToolPage([imageFixture().broken], "fallback", () => outer ?? delegate);
+	const row = ui.getScreenLines().findIndex((line) => line.includes("open preview")) + 1;
+	expect(row).toBeGreaterThan(0);
+	const press = () => terminal.sendInput(`\x1b[<0;2;${row}M`);
+	const drag = () => terminal.sendInput(`\x1b[<32;3;${row}M`);
+	const release = () => terminal.sendInput(`\x1b[<0;2;${row}m`);
+	return { ui, terminal, press, drag, release };
+}
+
+for (const { name, create } of [
+	{ name: "Box", create: () => new Box(0, 0) },
+	{ name: "VStack", create: () => new VStack() },
+]) {
+	it(`toolExecution_nestedPrivate${name}ReplacedWithIdenticalOutput_dropsFocusAndCapture`, () => {
+		checkPrivateHostReplacement(create, new Container());
+	});
+	it(`toolExecution_directPrivate${name}ReplacedWithIdenticalOutput_dropsFocusAndCapture`, () => {
+		checkPrivateHostReplacement(create);
+	});
+}
+
+function checkPrivateHostReplacement(create: () => Box | VStack, outer?: Container) {
+	const events: string[] = [];
+	function createHost(label: string) {
+		const host = create();
+		host.addChild({
+			render: () => ["open preview"],
+			invalidate: () => {},
+			handleInput: (key) => events.push(`${label}:${key}`),
+			handleMouse(event) {
+				events.push(`${label}:${event.type}`);
+				return { handled: true, focus: event.type === "press", capture: event.type === "press" };
+			},
+		});
+		return host;
+	}
+	let activeHost = createHost("original");
+	const { ui, terminal, press, drag, release } = renderPrivatePreview(() => activeHost, outer);
+	press();
+	ui.renderNow();
+	terminal.sendInput("p");
+	drag();
+	expect(events).toEqual(["original:press", "original:p", "original:drag"]);
+	events.length = 0;
+	activeHost = createHost("replacement");
+	ui.renderNow();
+	terminal.sendInput("q");
+	drag();
+	release();
+	expect(events).toEqual([]);
+	expect(ui.getFocusedComponent()).toBeNull();
+	press();
+	terminal.sendInput("r");
+	drag();
+	release();
+	expect(events).toEqual(["replacement:press", "replacement:r", "replacement:drag", "replacement:release"]);
+}
+
 it("toolExecution_previewEnablesInputOnPress_receivesKeys", () => {
 	const { terminal, events, press } = previewFixture("enableInput");
 	press();
@@ -282,6 +348,25 @@ it("toolExecution_disabledOuterGetter_sendsKeysOnlyWhileMiddleHostRemains", () =
 	outer.addChild(child);
 	terminal.sendInput("q");
 	expect(input).toHaveBeenCalledOnce();
+});
+
+it("toolExecution_disabledOuterGetter_sendsKeysOnlyWhilePrivateBoxContainsInput", () => {
+	const read = vi.fn(() => undefined);
+	const outer = new Container();
+	Object.defineProperty(outer, "handleInput", { get: read });
+	const box = new Box(0, 0);
+	const input = new Input({ prompt: "open preview " });
+	box.addChild(input);
+	const { terminal, press, release } = renderPrivatePreview(() => box, outer);
+	press();
+	release();
+	expect(read).not.toHaveBeenCalled();
+	terminal.sendInput("p");
+	expect(read).toHaveBeenCalledOnce();
+	expect(input.getValue()).toBe("p");
+	box.removeChild(input);
+	terminal.sendInput("q");
+	expect(input.getValue()).toBe("p");
 });
 
 it("toolExecution_reusedContainerKeepsNestedChild_preservesCaptureAndFocus", () => {

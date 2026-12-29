@@ -590,6 +590,53 @@ async function checkLivePreviewWarning(contentSource: "original" | "copy" | "col
 	expect(screen()).toContain("No matches");
 }
 
+it("rebuildChatFromMessages_customMessagesShareContent_keepsImageWarningsIndependent", async () => {
+	const { message, preview, content, read } = imagePreview((picture, event) => {
+		if (event === "click") void picture.data;
+	});
+	const { mode, ui, session, terminal, screen, click } = await liveHistoryFixture({
+		extensionFactories: [(pi) => pi.registerMessageRenderer(message.customType, preview)],
+	});
+	session.settingsManager.setShowImages(false);
+	await session.sendCustomMessage(message);
+	const first = session.sessionManager.getLeafEntry();
+	await session.sendCustomMessage({ ...message, content });
+	const second = session.sessionManager.getLeafEntry();
+	assert(first?.type === "custom_message" && second?.type === "custom_message");
+	expect(first.id).not.toBe(second.id);
+	expect(first.content === content && second.content === content).toBe(true);
+	ui.renderNow();
+	expect(screen().match(/open preview/g)).toHaveLength(2);
+	expect(read).not.toHaveBeenCalled();
+	click("open preview");
+	ui.renderNow();
+	expect(read).toHaveBeenCalledOnce();
+	mode.rebuildChatFromMessages();
+	ui.renderNow();
+	searchHistory(terminal, "unavailable");
+	ui.renderNow();
+	expect(screen()).toContain("1/1");
+	expect(screen()).toMatch(/open preview.*\[Image unavailable\].*open preview/s);
+	expect(read).toHaveBeenCalledOnce();
+	terminal.sendInput("\x1b");
+	ui.renderNow();
+
+	const secondRow = ui.getScreenLines().findLastIndex((line) => line.includes("open preview")) + 1;
+	expect(secondRow).toBeGreaterThan(0);
+	terminal.sendInput(`\x1b[<0;2;${secondRow}M`);
+	terminal.sendInput(`\x1b[<0;2;${secondRow}m`);
+	ui.renderNow();
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(2);
+	read.mockReturnValue("QUJDRA==");
+	click("open preview");
+	ui.renderNow();
+	mode.rebuildChatFromMessages();
+	ui.renderNow();
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+	expect(screen()).toMatch(/open preview.*open preview.*\[Image unavailable\]/s);
+	expect(read).toHaveBeenCalledTimes(3);
+});
+
 for (const failures of [1, 2]) {
 	it(`toolExecution_retryWith${failures}FailedImages_removesOnlyRecoveredWarningFromSearch`, () => {
 		const second = failures === 2 ? brokenImageFixture() : undefined;
@@ -1319,37 +1366,57 @@ for (const role of ["user", "assistant"] as const) {
 	});
 }
 
-it("setToolsExpanded_registeredPreviewLosesSelectedChild_doesNotCopySpacedSuccessor", async () => {
-	const { mode, session, ui, terminal, screen, copySelection } = historyFixture();
-	const preview = new Container();
-	const first = new Text("first", 0, 0);
-	preview.addChild(first);
-	preview.addChild(new Text("f i r s t", 0, 0));
-	session.extensionRunner.getMessageRenderer.mockReturnValue((_message, { expanded }) => {
-		if (expanded) preview.removeChild(first);
-		return preview;
-	});
-	mode.renderSessionEntries(
-		entries({ role: "custom", customType: "note", content: "text", display: true, timestamp: 0 }, ...prompts),
-	);
-	ui.renderNow();
-	ui.scrollToTop();
-	ui.renderNow();
-	const lines = screen().split("\n");
-	const row = lines.findIndex((line) => line.startsWith("first")) + 1;
-	expect(row).toBeGreaterThan(0);
-	terminal.sendInput(`\x1b[<0;1;${row}M`);
-	terminal.sendInput(`\x1b[<0;5;${row}m`);
-	expect(ui.hasActiveSelection()).toBe(true);
-	mode.setToolsExpanded(true);
-	ui.renderNow();
-	expect(screen()).not.toContain("first");
-	expect(screen()).toContain("f i r s t");
-	expect(await ui.copyActiveSelectionToClipboard()).toBe(false);
-	expect(copySelection).not.toHaveBeenCalled();
-});
+const registeredPreviews = ["registeredCustom", "defaultTool", "selfTool"] as const;
+type RegisteredPreview = (typeof registeredPreviews)[number];
 
-for (const role of ["user", "assistant", "custom", "registeredCustom"] as const) {
+function previewEntries(
+	fixture: ReturnType<typeof historyFixture>,
+	role: RegisteredPreview,
+	text: string,
+	render: (_message: unknown, options: { expanded: boolean }) => Component,
+) {
+	if (role === "registeredCustom") {
+		fixture.session.extensionRunner.getMessageRenderer.mockReturnValue(render);
+		return entries({ role: "custom", customType: "note", content: text, display: true, timestamp: 0 }, ...prompts);
+	}
+	fixture.getTool.mockReturnValue({ renderShell: role === "defaultTool" ? "default" : "self", renderResult: render });
+	return entries(assistant(pictureCall), result(pictureCall, text), ...prompts);
+}
+
+for (const role of registeredPreviews) {
+	const name = role === "registeredCustom" ? "registered" : role;
+	it(`setToolsExpanded_${name}PreviewLosesSelectedChild_doesNotCopySpacedSuccessor`, async () => {
+		const fixture = historyFixture();
+		const { mode, ui, terminal, screen, copySelection } = fixture;
+		const preview = new Container();
+		const first = new Text("first", 0, 0);
+		preview.addChild(first);
+		preview.addChild(new Text("f i r s t", 0, 0));
+		const saved = previewEntries(fixture, role, "text", (_message, { expanded }) => {
+			if (expanded) preview.removeChild(first);
+			return preview;
+		});
+		mode.renderSessionEntries(saved);
+		ui.renderNow();
+		ui.scrollToTop();
+		ui.renderNow();
+		const lines = screen().split("\n");
+		const row = lines.findIndex((line) => line.includes("first"));
+		expect(row).toBeGreaterThanOrEqual(0);
+		const column = lines[row].indexOf("first") + 1;
+		terminal.sendInput(`\x1b[<0;${column};${row + 1}M`);
+		terminal.sendInput(`\x1b[<0;${column + 4};${row + 1}m`);
+		expect(ui.hasActiveSelection()).toBe(true);
+		mode.setToolsExpanded(true);
+		ui.renderNow();
+		expect(screen()).not.toContain("first");
+		expect(screen()).toContain("f i r s t");
+		expect(await ui.copyActiveSelectionToClipboard()).toBe(false);
+		expect(copySelection).not.toHaveBeenCalled();
+	});
+}
+
+for (const role of ["user", "assistant", "custom", ...registeredPreviews] as const) {
 	it(`renderSessionEntries_${role}QuoteWidenedAndEvicted_copiesSelectedWord`, async () => {
 		const { ui, terminal, pages, screen, copySelection } = selectWrappedQuote(role);
 		terminal.resize(40, terminal.rows);
@@ -1364,20 +1431,52 @@ for (const role of ["user", "assistant", "custom", "registeredCustom"] as const)
 	});
 }
 
-function selectWrappedQuote(role: "user" | "assistant" | "custom" | "registeredCustom") {
+for (const refresh of ["settings", "conditional"] as const) {
+	it(`interactiveMode_${refresh}Rebuild_keepsRegisteredPreviewQuoteSelected`, async () => {
+		const { mode, session, ui, pages, screen, copySelection } = selectWrappedQuote("registeredCustom", refresh);
+		const previous = pages()[0];
+		expect(previous.isMounted).toBe(true);
+		if (refresh === "settings") {
+			session.settingsManager.getNotices.mockReturnValue({ cacheMisses: false, cacheWarming: true });
+			mode.rebuildChatFromMessages();
+		} else mode.setToolsExpanded(true);
+		ui.renderNow();
+		expect(pages()[0]).not.toBe(previous);
+		expect(screen()).toContain("│ fghij");
+		expect(await ui.copyActiveSelectionToClipboard()).toBe(true);
+		expect(copySelection).toHaveBeenCalledExactlyOnceWith("fghij");
+	});
+}
+
+function selectWrappedQuote(
+	role: "user" | "assistant" | "custom" | RegisteredPreview,
+	refresh?: "settings" | "conditional",
+) {
 	const fixture = historyFixture();
-	const { mode, ui, terminal, screen } = fixture;
+	const { mode, ui, terminal, screen, session } = fixture;
 	const text = "> abcde fghij";
-	let message: AgentMessage;
-	if (role === "user") message = { ...prompts[0], content: text };
-	else if (role === "assistant") message = assistant({ type: "text", text });
-	else message = { role: "custom", customType: "note", content: text, display: true, timestamp: 0 };
-	if (role === "registeredCustom") {
+	let saved: SessionEntry[];
+	if (role === "user") saved = entries({ ...prompts[0], content: text }, ...prompts);
+	else if (role === "assistant") saved = entries(assistant({ type: "text", text }), ...prompts);
+	else if (role === "custom") {
+		saved = entries({ role: "custom", customType: "note", content: text, display: true, timestamp: 0 }, ...prompts);
+	} else {
 		const markdownTheme = theme.getMarkdownTheme();
-		fixture.session.extensionRunner.getMessageRenderer.mockReturnValue(() => new Markdown(text, 0, 0, markdownTheme));
+		saved = previewEntries(fixture, role, text, () => new Markdown(text, 0, 0, markdownTheme));
 	}
+	if (refresh === "conditional") {
+		session.extensionRunner.getEntryRenderer.mockReturnValue(renderConditionalEntry);
+		saved.push({
+			type: "custom",
+			id: "conditional",
+			customType: "note",
+			parentId: saved.at(-1)!.id,
+			timestamp: new Date(0).toISOString(),
+		});
+	}
+	session.sessionManager.buildContextEntries.mockReturnValue(saved);
 	terminal.resize(9, terminal.rows);
-	mode.renderSessionEntries(entries(message, ...prompts));
+	mode.renderSessionEntries(saved);
 	ui.renderNow();
 	ui.scrollToTop();
 	ui.renderNow();
@@ -2556,6 +2655,35 @@ it("renderSessionEntries_expandedCallFinishesBeforeFirstMount_skipsCollapsedImag
 	expect(pages()[0].isMounted).toBe(false);
 	expect(getTool).not.toHaveBeenCalled();
 	checkSearch();
+});
+
+it("renderSessionEntries_pendingToolEvictedBeforeStart_readsResultImageOnlyOnRemount", async () => {
+	const { mode, ui, pages, tools, screen, read, finish } = expandedToolFixture();
+	read.mockReturnValue("QUJDRA==");
+	mode.renderSessionEntries(entries(assistant(pictureCall), ...prompts));
+	ui.renderNow();
+	ui.scrollToTop();
+	ui.renderNow();
+	const visited = tools(pages()[0])[0];
+	assert.isDefined(visited);
+	ui.scrollToBottom();
+	ui.renderNow();
+	expect(pages()[0].isMounted).toBe(false);
+	await mode.handleEvent({
+		type: "tool_execution_start",
+		toolCallId: pictureCall.id,
+		toolName: pictureCall.name,
+		args: pictureCall.arguments,
+	});
+	await finish();
+	ui.renderNow();
+	expect(pages()[0].isMounted).toBe(false);
+	expect(read).not.toHaveBeenCalled();
+	ui.scrollToTop();
+	ui.renderNow();
+	expect(tools(pages()[0])[0]).not.toBe(visited);
+	expect(screen()).toContain("QUJDRA==");
+	expect(read).toHaveBeenCalledOnce();
 });
 
 it("rebuildChatFromMessages_parallelToolStillRunning_keepsCompletedResultUntilPersistence", async () => {
