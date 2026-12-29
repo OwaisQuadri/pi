@@ -9,6 +9,7 @@ import {
 	type Focusable,
 	getCapabilities,
 	getImageDimensions,
+	getRenderedHost,
 	hyperlink,
 	imageFallback,
 	isFocusable,
@@ -167,6 +168,7 @@ export class RendererRow {
 	}
 
 	contentForRenderer<T extends ToolContent>(content: T[], identity: object): T[] {
+		const previousReaders = this.readers;
 		this.failureCount = 0;
 		this.readers = undefined;
 		this.fallback = undefined;
@@ -178,6 +180,7 @@ export class RendererRow {
 			if (display === content) display = content.slice();
 			this.isReaderExposed = true;
 			this.readers ??= new WeakMap();
+			if (previousReaders?.get(key)?.outcome?.kind === "unavailable") RendererRow.failedImages(identity).add(key);
 			const reader = this.readers.get(key) ?? this.createReader(block, key, identity);
 			this.readers.set(key, reader);
 			const descriptors = Object.getOwnPropertyDescriptors(block);
@@ -365,7 +368,8 @@ class ImageRendererPage extends ScrollPage {
 
 	private rememberStructure(component: Component): void {
 		this.knownTargets.add(component);
-		if (component instanceof MouseRegion) this.rememberStructure(component.child);
+		const host = component instanceof MouseRegion ? component.child : getRenderedHost(component);
+		if (host) this.rememberStructure(host);
 		else if (component instanceof Container || component instanceof Box || component instanceof ScrollPage) {
 			for (const child of component.children) this.rememberStructure(child);
 		}
@@ -527,6 +531,10 @@ class ImageRendererPage extends ScrollPage {
 	}
 
 	private dispatchMouse(component: Component, event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		if (component !== this.renderer && !this.isAttached(component, containsCurrentTarget)) {
+			this.reconcileTargets(containsCurrentTarget);
+			return undefined;
+		}
 		const result = dispatchMouseEvent(component, event);
 		if (!this.isMounted) return undefined;
 		this.reconcileTargets(containsCurrentTarget);

@@ -403,13 +403,14 @@ class PendingHistoryTool {
 	active?: ToolExecutionComponent;
 	private mounted?: WeakRef<ToolExecutionComponent>;
 	private args?: ToolCall["arguments"];
-	private isComplete = false;
+	private isComplete: boolean;
 	private isStarted = false;
 	private result?: Parameters<ToolExecutionComponent["updateResult"]>;
 
-	constructor(document: PagedDocument, active?: ToolExecutionComponent) {
+	constructor(document: PagedDocument, previous?: ToolExecutionComponent) {
 		this.document = document;
-		this.active = active;
+		this.isComplete = previous?.isArgsComplete ?? false;
+		if (previous?.isExecutionStarted) this.active = previous;
 	}
 
 	mount(component: ToolExecutionComponent): void {
@@ -467,7 +468,7 @@ function historyPages(
 	hasCustomContent: (source: HistoryItem) => boolean,
 ) {
 	const pages: HistoryItem[][] = [];
-	const calls = new Map<string, { page: HistoryItem[]; call: ToolCall }>();
+	const calls = new Map<string, { page: HistoryItem[]; source: HistoryItem; blockIndex: number }>();
 	let page: HistoryItem[] = [];
 	let trailingUsage: Extract<HistoryItem, { kind: "cache_warm" }> | undefined;
 	const append = (source: HistoryItem) => {
@@ -510,11 +511,11 @@ function historyPages(
 		}
 		append(source);
 		if (kind === "message" && item.role === "assistant") {
-			for (const block of item.content) {
+			for (const [blockIndex, block] of item.content.entries()) {
 				if (block.type !== "toolCall") continue;
 				prepareHistoryWrite(block, fallbackWrites);
 				if (item.stopReason !== "aborted" && item.stopReason !== "error") {
-					calls.set(block.id, { page, call: block });
+					calls.set(block.id, { page, source, blockIndex });
 				}
 			}
 		}
@@ -4825,7 +4826,7 @@ export class InteractiveMode {
 			this.updateEditorBorderColor();
 		}
 
-		const pending = new Map<ToolCall, PendingHistoryTool>();
+		const pending = new Map<HistoryItem, Map<number, PendingHistoryTool>>();
 		const fallbackWrites = new WeakSet<ToolCall>();
 		const render = (
 			page: readonly HistoryItem[],
@@ -4854,9 +4855,9 @@ export class InteractiveMode {
 					const thinking = directThinking?.get(message);
 					this.addMessageToChat(message, { history, messageId: id, timestamp, thinking }, chat);
 					// Render tool call components
-					for (const content of message.content) {
+					for (const [blockIndex, content] of message.content.entries()) {
 						if (content.type === "toolCall") {
-							const unresolved = pending.get(content);
+							const unresolved = pending.get(source)?.get(blockIndex);
 							const display = {
 								showImages: this.settingsManager.getShowImages(),
 								imageWidthCells: this.settingsManager.getImageWidthCells(),
@@ -4949,13 +4950,15 @@ export class InteractiveMode {
 			const hasCustomContent = ({ kind, item }: HistoryItem) =>
 				kind === "custom" && this.createCustomEntryComponent(item)?.hasContent() === true;
 			const plan = historyPages(visible, fallbackWrites, hasCustomContent);
-			for (const [id, { call }] of plan.calls) {
+			for (const [id, { source, blockIndex }] of plan.calls) {
 				const existing = previous?.get(id);
 				const tool =
 					existing instanceof PendingHistoryTool
 						? existing
 						: new PendingHistoryTool(this.documentContainer, existing);
-				pending.set(call, tool);
+				const tools = pending.get(source) ?? new Map<number, PendingHistoryTool>();
+				tools.set(blockIndex, tool);
+				pending.set(source, tools);
 				const completed = this.unpersistedToolResults?.get(id);
 				if (completed) tool.updateResult(completed);
 				else this.pendingTools.set(id, tool);
@@ -4976,15 +4979,16 @@ export class InteractiveMode {
 						return chat;
 					});
 					if (thinking?.size || isTransferring) {
-						for (const { kind, item } of page) {
+						for (const source of page) {
+							const { kind, item } = source;
 							if (kind !== "message" || item.role !== "assistant") continue;
 							const overrides = thinking?.get(item);
 							if (overrides) history.thinking.set(item, overrides);
-							if (!isTransferring) continue;
-							for (const block of item.content) {
-								if (block.type !== "toolCall") continue;
-								const tool = pending.get(block);
-								if (tool?.active && this.pendingTools.get(block.id) === tool) {
+							const tools = isTransferring && pending.get(source);
+							if (!tools) continue;
+							for (const [blockIndex, tool] of tools) {
+								const block = item.content[blockIndex];
+								if (block.type === "toolCall" && tool.active && this.pendingTools.get(block.id) === tool) {
 									this.documentContainer.transferInputUntilLayout(tool, history);
 								}
 							}
