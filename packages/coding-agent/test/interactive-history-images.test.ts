@@ -1,7 +1,10 @@
 import { fauxAssistantMessage, fauxToolCall, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import {
+	Box,
+	type Component,
 	Container,
 	getKeybindings,
+	MouseRegion,
 	PagedDocument,
 	resetCapabilitiesCache,
 	ScrollPage,
@@ -11,6 +14,7 @@ import {
 	stripTerminalSequences,
 	Text,
 	TuiAltScreen,
+	VStack,
 } from "@earendil-works/pi-tui";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
@@ -28,7 +32,7 @@ const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwA
 
 function imageFixture() {
 	const error = new Error("snapshot read failed");
-	const read = vi.fn(() => {
+	const read = vi.fn<() => string>(() => {
 		throw error;
 	});
 	const image: ImageContent = { type: "image", mimeType: "image/png", data: PNG };
@@ -39,15 +43,337 @@ function imageFixture() {
 		image,
 		{ type: "text", text: "after" },
 	];
-	return { error, read, content };
+	return { error, read, content, broken, image };
 }
+
+function renderToolPage(
+	content: (TextContent | ImageContent)[],
+	display: "inline" | "fallback",
+	renderResult?: ToolRenderers["renderResult"],
+) {
+	initTheme("dark");
+	setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+	onTestFinished(resetCapabilitiesCache);
+	const terminal = new VirtualTerminal(80, 32);
+	const ui = new TuiAltScreen(terminal);
+	const tool = new ToolExecutionComponent(
+		"pictures",
+		"id",
+		{},
+		{ showImages: display === "inline", imageWidthCells: 4 },
+		renderResult ? { renderShell: "self", renderResult } : undefined,
+		ui,
+		".",
+	);
+	tool.updateResult({ content, isError: false });
+	const chat = new Container();
+	chat.addChild(
+		new ScrollPage(1, () => {
+			const page = new Container();
+			page.addChild(tool);
+			return page;
+		}),
+	);
+	const document = new PagedDocument([], chat);
+	ui.addChild(document);
+	ui.setLayoutRoot(new ScrollView(document, { primary: true, follow: "end" }));
+	ui.start();
+	onTestFinished(() => ui.stop({ preserveScreen: true }));
+	ui.renderNow();
+	return { tool, terminal, ui, screen: () => stripTerminalSequences(ui.getScreenLines().join("\n")) };
+}
+
+function previewFixture(
+	scenario: "replace" | "retain" | "replaceStack" | "retainStack" | "resize" | "click" | "delegate" | "enableInput",
+) {
+	const events: string[] = [];
+	function preview(name: string, focus: "press" | "click" | "none" = "press"): Component {
+		const input = (key: string) => events.push(`${name}:${key}`);
+		return {
+			render: () => [name],
+			invalidate: () => {},
+			handleInput: scenario === "enableInput" ? undefined : input,
+			handleMouse(event) {
+				events.push(`${name}:${event.type}`);
+				if (scenario === "enableInput" && event.type === "press") this.handleInput = input;
+				if (event.type === "press") return { focus: focus === "press", capture: true };
+				return event.type === focus ? { focus: true } : { handled: true };
+			},
+		};
+	}
+	const original = preview("original", scenario === "click" ? "click" : "press");
+	const replacement = preview("replacement");
+	class ResponsivePreview extends Container {
+		override render(width: number) {
+			this.clear();
+			this.addChild(new MouseRegion(width < 60 ? replacement : original, () => undefined));
+			return super.render(width);
+		}
+	}
+	const image: ImageContent = {
+		type: "image",
+		mimeType: "image/png",
+		get data() {
+			return PNG;
+		},
+	};
+	const page = renderToolPage([image], "fallback", (_result, { expanded }, _theme, { lastComponent }) => {
+		if (scenario === "resize") return lastComponent ?? new ResponsivePreview();
+		if (scenario === "enableInput") return original;
+		if (scenario === "replaceStack" || scenario === "retainStack") {
+			const stack = lastComponent instanceof VStack ? lastComponent : new VStack();
+			stack.clear();
+			stack.addChild(expanded && scenario === "replaceStack" ? replacement : original);
+			return stack;
+		}
+		if (scenario === "delegate") {
+			if (expanded) return replacement;
+			if (lastComponent) return lastComponent;
+			const inner = new Container();
+			inner.addChild(original);
+			return {
+				render: (width) => inner.render(width),
+				invalidate: () => inner.invalidate(),
+				handleMouse: (event) => inner.handleMouse(event),
+			};
+		}
+		const container = lastComponent instanceof Container ? lastComponent : new Container();
+		container.clear();
+		const box = new Box(0, 0);
+		const child = expanded && scenario === "replace" ? replacement : original;
+		box.addChild(new MouseRegion(child, () => undefined));
+		if (scenario === "click") box.addChild(preview("sibling", "none"));
+		container.addChild(box);
+		return container;
+	});
+	const y = page.ui.getScreenLines().findIndex((line) => line.includes("original")) + 1;
+	expect(y).toBeGreaterThan(0);
+	const press = (offset = 0) => page.terminal.sendInput(`\x1b[<0;2;${y + offset}M`);
+	const release = (offset = 0) => page.terminal.sendInput(`\x1b[<0;2;${y + offset}m`);
+	const drag = () => page.terminal.sendInput(`\x1b[<32;3;${y}M`);
+	return { ...page, events, press, release, drag };
+}
+
+it("toolExecution_reusedContainerReplacesFocusedChild_waitsForNewClick", () => {
+	const { tool, ui, terminal, screen, events, press, release } = previewFixture("replace");
+	press();
+	release();
+	terminal.sendInput("p");
+	expect(events).toContain("original:p");
+	events.length = 0;
+	tool.setExpanded(true);
+	ui.renderNow();
+	expect(screen()).toContain("replacement");
+	expect(ui.getFocusedComponent()).toBeNull();
+	terminal.sendInput("q");
+	expect(events).toEqual([]);
+	press();
+	release();
+	terminal.sendInput("r");
+	expect(events).toEqual(["replacement:press", "replacement:release", "replacement:click", "replacement:r"]);
+});
+
+it("toolExecution_reusedContainerReplacesPressedChild_dropsCapture", () => {
+	const { tool, ui, events, press, drag, release } = previewFixture("replace");
+	press();
+	tool.setExpanded(true);
+	ui.renderNow();
+	drag();
+	release();
+	expect(events).toEqual(["original:press"]);
+});
+
+it("toolExecution_childReplacedBeforePaint_dropsFocusAndCapture", () => {
+	const { tool, terminal, events, press, drag, release } = previewFixture("replace");
+	press();
+	tool.setExpanded(true);
+	terminal.sendInput("p");
+	drag();
+	release();
+	expect(events).toEqual(["original:press"]);
+});
+
+it("toolExecution_privateContainer_keepsFocusAndCaptureUntilRendererChanges", () => {
+	const { tool, ui, terminal, screen, events, press, drag, release } = previewFixture("delegate");
+	press();
+	ui.renderNow();
+	terminal.sendInput("p");
+	drag();
+	expect(events).toEqual(["original:press", "original:p", "original:drag"]);
+	events.length = 0;
+	tool.setExpanded(true);
+	ui.renderNow();
+	expect(screen()).toContain("replacement");
+	terminal.sendInput("q");
+	release();
+	expect(events).toEqual([]);
+});
+
+it("toolExecution_previewEnablesInputOnPress_receivesKeys", () => {
+	const { terminal, events, press } = previewFixture("enableInput");
+	press();
+	terminal.sendInput("p");
+	expect(events).toEqual(["original:press", "original:p"]);
+});
+
+it("toolExecution_reusedContainerKeepsNestedChild_preservesCaptureAndFocus", () => {
+	const { tool, ui, terminal, events, press, drag, release } = previewFixture("retain");
+	press();
+	tool.setExpanded(true);
+	ui.renderNow();
+	drag();
+	release();
+	terminal.sendInput("p");
+	expect(events).toEqual(["original:press", "original:drag", "original:release", "original:p"]);
+});
+
+it("toolExecution_reusedVStackKeepsChild_preservesFocusAndCapture", () => {
+	const { tool, ui, terminal, events, press, drag, release } = previewFixture("retainStack");
+	press();
+	const focus = ui.getFocusedComponent();
+	expect(focus).not.toBeNull();
+	tool.setExpanded(true);
+	ui.renderNow();
+	expect(ui.getFocusedComponent()).toBe(focus);
+	terminal.sendInput("p");
+	drag();
+	release();
+	expect(events).toEqual(["original:press", "original:p", "original:drag", "original:release"]);
+});
+
+it("toolExecution_reusedVStackReplacesChild_dropsFocusAndCapture", () => {
+	const { tool, ui, terminal, screen, events, press, drag, release } = previewFixture("replaceStack");
+	press();
+	tool.setExpanded(true);
+	terminal.sendInput("o");
+	drag();
+	ui.renderNow();
+	expect(screen()).toContain("replacement");
+	expect(ui.getFocusedComponent()).toBeNull();
+	terminal.sendInput("p");
+	drag();
+	release();
+	expect(events).toEqual(["original:press"]);
+	press();
+	release();
+	terminal.sendInput("q");
+	expect(events).toContain("replacement:q");
+});
+
+it("toolExecution_resizeReplacesChildDuringRender_dropsFocusAndCapture", () => {
+	const { ui, terminal, screen, events, press, drag, release } = previewFixture("resize");
+	press();
+	terminal.sendInput("p");
+	terminal.resize(40, terminal.rows);
+	ui.renderNow();
+	expect(screen()).toContain("replacement");
+	expect(ui.getFocusedComponent()).toBeNull();
+	drag();
+	release();
+	terminal.sendInput("q");
+	expect(events).toEqual(["original:press", "original:p"]);
+});
+
+it("toolExecution_resizeKeepsChildDuringRender_preservesFocusAndCapture", () => {
+	const { ui, terminal, events, press, drag, release } = previewFixture("resize");
+	press();
+	terminal.resize(70, terminal.rows);
+	ui.renderNow();
+	drag();
+	release();
+	terminal.sendInput("p");
+	expect(events).toEqual(["original:press", "original:drag", "original:release", "original:p"]);
+});
+
+it("toolExecution_siblingPressWithoutFocus_keepsChildFocusedByClick", () => {
+	const { ui, terminal, events, press, release } = previewFixture("click");
+	press();
+	expect(ui.getFocusedComponent()).toBeNull();
+	release();
+	terminal.sendInput("p");
+	expect(events).toEqual(["original:press", "original:release", "original:click", "original:p"]);
+	events.length = 0;
+	press(1);
+	terminal.sendInput("q");
+	release(1);
+	expect(events).toEqual(["sibling:press", "original:q", "sibling:release", "sibling:click"]);
+});
+
+it("toolExecution_genericInlineFailure_reusesReadUntilResultReplacement", () => checkInlineImageRead());
+
+it("toolExecution_rendererLeavesImageToTerminal_reusesReadUntilResultReplacement", () =>
+	checkInlineImageRead(() => new Text("preview", 0, 0)));
+
+function checkInlineImageRead(renderResult?: ToolRenderers["renderResult"]) {
+	const { broken, read } = imageFixture();
+	const { ui, tool, screen } = renderToolPage([broken], "inline", renderResult);
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+	expect(read).toHaveBeenCalledOnce();
+	read.mockReturnValue(PNG);
+	tool.setExpanded(true);
+	ui.renderNow();
+	if (renderResult) expect(screen()).toContain("preview");
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(1);
+	expect(read).toHaveBeenCalledOnce();
+	tool.updateResult({ content: [broken], isError: false });
+	ui.renderNow();
+	expect(read).toHaveBeenCalledTimes(2);
+	expect(screen()).not.toContain("[Image unavailable]");
+	expect(ui.getScreenLines().filter((line) => line.includes(PNG))).toHaveLength(1);
+}
+
+function checkTruncatedImages(display: "inline" | "fallback") {
+	const first = imageFixture();
+	const second = imageFixture();
+	const lines = Array.from({ length: 10 }, (_, index) => `line ${index + 1}`);
+	lines.push("[Image unavailable]", "last line");
+	const content: (TextContent | ImageContent)[] = [
+		{ type: "text", text: lines.join("\n") },
+		first.broken,
+		first.image,
+		second.broken,
+	];
+	const { tool, ui, terminal, screen } = renderToolPage(content, display, (result) => {
+		const image = result.content.find((block) => block.type === "image");
+		return new Text(image?.data ?? "", 0, 0);
+	});
+	expect(screen()).toContain("line 10");
+	expect(screen()).not.toContain("last line");
+	expect(screen()).toContain(display === "inline" ? "2 more lines" : "3 more lines");
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(2);
+	expect(screen()).not.toContain("[Image: [image/png] 1x1]");
+	if (display === "inline") expect(ui.getScreenLines().filter((line) => line.includes(PNG))).toHaveLength(1);
+	terminal.sendInput("\x1b[102;6u");
+	terminal.sendInput("unavailable");
+	ui.renderNow();
+	expect(screen()).toMatch(/[12]\/2/);
+	terminal.sendInput("\x1b");
+	tool.setExpanded(true);
+	ui.renderNow();
+	expect(screen()).toContain("last line");
+	expect(screen()).not.toContain("more lines");
+	expect(screen().match(/\[Image unavailable\]/g)).toHaveLength(3);
+	if (display === "inline") {
+		expect(ui.getScreenLines().filter((line) => line.includes(PNG))).toHaveLength(1);
+	} else {
+		expect(screen()).toMatch(
+			/last line.*\[Image unavailable\].*\[Image: \[image\/png\] 1x1\].*\[Image unavailable\]/s,
+		);
+	}
+	expect(first.read).toHaveBeenCalledOnce();
+	expect(second.read).toHaveBeenCalledOnce();
+}
+
+it("toolExecution_truncatedFallback_showsAndFindsEachFailedImage", () => checkTruncatedImages("fallback"));
+
+it("toolExecution_truncatedInline_showsAndFindsEachFailedImage", () => checkTruncatedImages("inline"));
 
 function expectOneImageIndicator({
 	kind,
 	phase,
 }: {
 	kind: "customMessage" | "toolExecution";
-	phase: "immediate" | "render" | "invalidate" | "press" | "click" | "input";
+	phase: "immediate" | "render" | "invalidate" | "press" | "click" | "input" | "inputGetter" | "childGetter";
 }) {
 	initTheme("dark");
 	const { error, read, content } = imageFixture();
@@ -58,8 +384,7 @@ function expectOneImageIndicator({
 		const image = typeof content === "string" ? undefined : content.find((block) => block.type === "image");
 		const width = () => decodeWidth(image?.data ?? "");
 		if (phase === "immediate") return new Text(width(), 0, 0);
-		const preview = new Container();
-		preview.addChild({
+		const child: Component = {
 			render: () => [phase === "render" ? width() : "waiting"],
 			invalidate: () => {
 				if (phase === "invalidate") width();
@@ -70,16 +395,26 @@ function expectOneImageIndicator({
 				return { handled: true };
 			},
 			handleInput: width,
-		});
+		};
+		if (phase === "inputGetter" || phase === "childGetter") {
+			Object.defineProperty(child, "handleInput", { get: () => (width() ? width : undefined) });
+			if (phase === "inputGetter") return child;
+		}
+		const preview = new Container();
+		preview.addChild(child);
 		return preview;
 	}
 
 	let row: Container;
 	if (kind === "customMessage") {
-		row = new CustomMessageComponent(
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		onTestFinished(resetCapabilitiesCache);
+		const custom = new CustomMessageComponent(
 			{ role: "custom", customType: "pictures", content, display: true, timestamp: 0 },
 			renderer,
 		);
+		custom.setImageWidthCells(4);
+		row = custom;
 	} else {
 		const tool = new ToolExecutionComponent(
 			"pictures",
@@ -93,14 +428,14 @@ function expectOneImageIndicator({
 		tool.updateResult({ content, isError: false });
 		row = tool;
 	}
-	if (phase !== "immediate") expect(read).not.toHaveBeenCalled();
+	if (phase !== "immediate" && phase !== "inputGetter") expect(read).not.toHaveBeenCalled();
 	if (phase === "invalidate") {
 		expect(row.render(80).join("\n")).toContain("waiting");
 		expect(read).not.toHaveBeenCalled();
 		row.invalidate();
 	}
 	let lines: readonly string[];
-	if (phase === "press" || phase === "click" || phase === "input") {
+	if (phase === "press" || phase === "click" || phase === "input" || phase === "childGetter") {
 		ui.addChild(row);
 		ui.start();
 		onTestFinished(() => ui.stop({ preserveScreen: true }));
@@ -122,40 +457,24 @@ function expectOneImageIndicator({
 	expect(output).toContain("before");
 	expect(output).toContain("after");
 	expect(output.match(/\[Image unavailable\]/g)).toHaveLength(1);
+	if (kind === "customMessage") expect(lines.filter((line) => line.includes(PNG))).toHaveLength(1);
 	expect(read).toHaveBeenCalledOnce();
 	expect(decodeWidth).not.toHaveBeenCalled();
 	expect(() => JSON.stringify(content)).toThrow(error);
 }
 
-it("customMessage_immediateImageReadFails_showsOneIndicator", () => {
-	expectOneImageIndicator({ kind: "customMessage", phase: "immediate" });
-});
+it("toolExecution_inputGetterReadsUnavailableImage_recoversWithoutInput", () =>
+	expectOneImageIndicator({ kind: "toolExecution", phase: "inputGetter" }));
 
-it("customMessage_renderImageReadFails_showsOneIndicator", () => {
-	expectOneImageIndicator({ kind: "customMessage", phase: "render" });
-});
-
-it("customMessage_invalidateImageReadFails_showsOneIndicator", () => {
-	expectOneImageIndicator({ kind: "customMessage", phase: "invalidate" });
-});
-
-it("toolExecution_immediateImageReadFails_showsOneIndicator", () => {
-	expectOneImageIndicator({ kind: "toolExecution", phase: "immediate" });
-});
-
-it("toolExecution_renderImageReadFails_showsOneIndicator", () => {
-	expectOneImageIndicator({ kind: "toolExecution", phase: "render" });
-});
-
-it("toolExecution_invalidateImageReadFails_showsOneIndicator", () => {
-	expectOneImageIndicator({ kind: "toolExecution", phase: "invalidate" });
-});
+it("toolExecution_childGetterReadsUnavailableImage_recoversOnFocus", () =>
+	expectOneImageIndicator({ kind: "toolExecution", phase: "childGetter" }));
 
 for (const kind of ["customMessage", "toolExecution"] as const) {
+	for (const phase of ["immediate", "render", "invalidate"] as const) {
+		it(`${kind}_${phase}ImageReadFails_showsOneIndicator`, () => expectOneImageIndicator({ kind, phase }));
+	}
 	for (const phase of ["press", "click", "input"] as const) {
-		it(`${kind}_${phase}ImageReadFails_stopsDecoder`, () => {
-			expectOneImageIndicator({ kind, phase });
-		});
+		it(`${kind}_${phase}ImageReadFails_stopsDecoder`, () => expectOneImageIndicator({ kind, phase }));
 	}
 }
 
@@ -174,7 +493,10 @@ it("customMessage_unrelatedChildError_propagates", () => {
 });
 
 for (const display of ["inline", "fallback"]) {
-	it(`renderSessionEntries_${display}ImageReadFails_keepsScrollAndSearchUsable`, () => {
+	it(`renderSessionEntries_${display}ImageReadFails_keepsScrollAndSearchUsable`, () => checkHistoryImages("tool"));
+	it(`renderSessionEntries_${display}CustomImageReadFails_keepsHealthySibling`, () => checkHistoryImages("custom"));
+
+	function checkHistoryImages(kind: "tool" | "custom") {
 		initTheme("dark");
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		onTestFinished(resetCapabilitiesCache);
@@ -190,6 +512,14 @@ for (const display of ["inline", "fallback"]) {
 			terminal: { showImages: display === "inline", imageWidthCells: 4 },
 			notices: { cacheMisses: false },
 		});
+		let renders = 0;
+		function renderer({ content }: Pick<CustomMessage, "content">) {
+			renders++;
+			const first = typeof content === "string" ? undefined : content.find((block) => block.type === "image");
+			if (display === "inline") return { render: () => [first?.data ?? ""], invalidate: () => {} };
+			return new Text(first?.data ?? "", 0, 0);
+		}
+		const extensionRunner = { getMessageRenderer: () => renderer };
 		const getTool = vi.fn<() => ToolRenderers | undefined>(() => undefined);
 		const mode: { renderSessionEntries(entries: SessionEntry[]): void } = Object.assign(
 			Object.create(InteractiveMode.prototype),
@@ -204,23 +534,27 @@ for (const display of ["inline", "fallback"]) {
 				pendingTools: new Map(),
 				getRegisteredToolDefinition: getTool,
 				getMarkdownTransformers: () => [],
-				runtimeHost: { session: { sessionManager, settingsManager, retryAttempt: 0 } },
+				runtimeHost: { session: { sessionManager, settingsManager, extensionRunner, retryAttempt: 0 } },
 			},
 		);
 		ui.start();
 		onTestFinished(() => ui.stop({ preserveScreen: true }));
 		const screen = () => stripTerminalSequences(ui.getScreenLines().join("\n"));
 		const { error, read, content } = imageFixture();
-		const call = fauxToolCall("pictures", {}, { id: "pictures" });
-		sessionManager.appendMessage(fauxAssistantMessage(call, { stopReason: "toolUse" }));
-		sessionManager.appendMessage({
-			role: "toolResult",
-			toolName: call.name,
-			toolCallId: call.id,
-			content,
-			isError: false,
-			timestamp: 0,
-		});
+		if (kind === "custom") {
+			sessionManager.appendCustomMessageEntry("pictures", content, true);
+		} else {
+			const call = fauxToolCall("pictures", {}, { id: "pictures" });
+			sessionManager.appendMessage(fauxAssistantMessage(call, { stopReason: "toolUse" }));
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolName: call.name,
+				toolCallId: call.id,
+				content,
+				isError: false,
+				timestamp: 0,
+			});
+		}
 		for (let i = 0; i < 100; i++) {
 			sessionManager.appendMessage({ role: "user", content: `request ${i}`, timestamp: 0 });
 		}
@@ -239,6 +573,8 @@ for (const display of ["inline", "fallback"]) {
 		if (display === "inline") {
 			expect(transmissions).toHaveLength(1);
 			expect(transmissions[0]).toContain(PNG);
+			expect(transmissions[0]).toContain(",c=4,");
+			expect(screen()).not.toContain("[Image: [image/png] 1x1]");
 		} else {
 			expect(transmissions).toHaveLength(0);
 			expect(screen().match(/\[Image: \[image\/png\] 1x1\]/g)).toHaveLength(1);
@@ -248,16 +584,8 @@ for (const display of ["inline", "fallback"]) {
 		ui.scrollToBottom();
 		ui.renderNow();
 		expect(chat.children.find((child) => child instanceof ScrollPage)?.isMounted).toBe(false);
-		let renders = 0;
-		getTool.mockReturnValue({
-			renderShell: "self",
-			renderResult({ content }) {
-				renders++;
-				const first = content.find((block) => block.type === "image");
-				if (display === "inline") return { render: () => [first?.data ?? ""], invalidate: () => {} };
-				return new Text(first?.data ?? "", 0, 0);
-			},
-		});
+		renders = 0;
+		getTool.mockReturnValue({ renderShell: "self", renderResult: renderer });
 		const previousKeybindings = getKeybindings();
 		setKeybindings(new KeybindingsManager({ "tui.altScreen.search": "ctrl+shift+f" }));
 		onTestFinished(() => setKeybindings(previousKeybindings));
@@ -271,5 +599,5 @@ for (const display of ["inline", "fallback"]) {
 		expect(read).toHaveBeenCalledTimes(1 + renders);
 		expect(() => JSON.stringify(sessionManager.buildSessionContext().messages)).toThrow(error);
 		expect(() => JSON.stringify(sessionManager.getEntries())).toThrow(error);
-	});
+	}
 }
