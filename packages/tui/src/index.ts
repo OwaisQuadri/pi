@@ -172,7 +172,7 @@ export {
 	compositeTuiLine,
 	dispatchMouseEvent,
 	type Focusable,
-	getRenderedHost,
+	getRenderedHosts,
 	isFocusable,
 	isViewportTUI,
 	type OverlayAnchor,
