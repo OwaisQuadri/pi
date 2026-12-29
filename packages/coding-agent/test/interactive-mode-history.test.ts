@@ -30,9 +30,12 @@ import type { CustomMessage } from "../src/core/messages.ts";
 import { SessionImages, sessionImageReader } from "../src/core/session-image.ts";
 import { type SessionEntry, SessionManager, type UsageEntry } from "../src/core/session-manager.ts";
 import { createShellRenderers } from "../src/core/tools/renderers/bash.ts";
+import { editRenderers } from "../src/core/tools/renderers/edit.ts";
 import { grepRenderers } from "../src/core/tools/renderers/grep.ts";
 import { readRenderers } from "../src/core/tools/renderers/read.ts";
 import { writeRenderers } from "../src/core/tools/renderers/write.ts";
+import { codemodeRenderers } from "../src/extensions/codemode/renderer.ts";
+import { createMcpToolRenderers } from "../src/extensions/mcp/tools.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { TreeSelectorComponent } from "../src/modes/interactive/components/tree-selector.ts";
@@ -1879,6 +1882,115 @@ async function checkPendingTool(source: "history" | "live") {
 	} finally {
 		vi.useRealTimers();
 	}
+}
+
+interface LiveSelection {
+	name: string;
+	source: "shell" | "codemode" | "mcp" | "fallback" | "edit";
+	change: "timer" | "partial" | "final" | "expansion";
+	word?: string;
+	isMidDrag?: boolean;
+}
+
+const liveSelections: LiveSelection[] = [
+	{ name: "runningShellTimer", source: "shell", change: "timer" },
+	{ name: "runningShellTimerMidDrag", source: "shell", change: "timer", isMidDrag: true },
+	{ name: "shellIdenticalPartial", source: "shell", change: "partial" },
+	{ name: "shellFinalResult", source: "shell", change: "final" },
+	{ name: "runningCodemodeTimer", source: "codemode", change: "timer" },
+	{ name: "mcpIdenticalPartial", source: "mcp", change: "partial" },
+	{ name: "fallbackIdenticalPartial", source: "fallback", change: "partial" },
+	{ name: "fallbackTitleExpanded", source: "fallback", change: "expansion", word: "lookup" },
+	{ name: "editDiffExpanded", source: "edit", change: "expansion", word: "replacement" },
+];
+
+for (const { name, source, change, word = "ready", isMidDrag } of liveSelections) {
+	it(`toolExecution_${name}_keepsSelectedWord`, async () => {
+		vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		const { mode, ui, terminal, getTool, screen, copySelection } = historyFixture();
+		const renderers: Record<LiveSelection["source"], ToolRenderers> = {
+			shell: createShellRenderers("$"),
+			codemode: codemodeRenderers,
+			mcp: createMcpToolRenderers("server/tool"),
+			fallback: {},
+			edit: { renderShell: "self", ...editRenderers },
+		};
+		getTool.mockReturnValue(renderers[source]);
+		const args = source === "codemode" ? { code: "ready()" } : {};
+		const tool = { toolCallId: "live", toolName: "lookup", args };
+		const output = {
+			content: [{ type: "text" as const, text: source === "codemode" ? "" : "ready" }],
+			details: source === "edit" ? { diff: "-1 original\n+1 replacement" } : undefined,
+		};
+		const update: AgentSessionEvent = { type: "tool_execution_update", ...tool, partialResult: output };
+		const end: AgentSessionEvent = { type: "tool_execution_end", ...tool, result: output, isError: false };
+		await mode.handleEvent({ type: "tool_execution_start", ...tool });
+		await mode.handleEvent(source === "edit" ? end : update);
+		ui.renderNow();
+		const { column, row } = findWord(screen(), word);
+		const release = `\x1b[<0;${column + word.length - 1};${row}m`;
+		terminal.sendInput(`\x1b[<0;${column};${row}M`);
+		if (isMidDrag) terminal.sendInput(`\x1b[<32;${column + 2};${row}M`);
+		else terminal.sendInput(release);
+		expect(ui.hasActiveSelection()).toBe(true);
+		if (change === "timer") {
+			expect(screen()).toContain("Elapsed 0.0s");
+			vi.advanceTimersByTime(1000);
+		} else if (change === "partial") await mode.handleEvent(update);
+		else if (change === "final") await mode.handleEvent(end);
+		else mode.setToolsExpanded(true);
+		ui.renderNow();
+		if (change === "timer") expect(screen()).toContain("Elapsed 1.0s");
+		if (change === "final") expect(screen()).toContain("Took 0.0s");
+		if (isMidDrag) terminal.sendInput(release);
+		expect(await ui.copyActiveSelectionToClipboard()).toBe(true);
+		expect(copySelection).toHaveBeenCalledExactlyOnceWith(word);
+	});
+}
+
+it("handleBashCommand_outputArrives_keepsSelectedCommandAndOutput", async () => {
+	const { mode, ui, terminal, session, screen, copySelection } = historyFixture();
+	const started = Promise.withResolvers<((chunk: string) => void) | undefined>();
+	const finish = Promise.withResolvers<void>();
+	session.executeBash.mockImplementation(async (_command, onChunk) => {
+		started.resolve(onChunk);
+		await finish.promise;
+		return { output: "ready\nmore\ndone\n", exitCode: 0, cancelled: false, truncated: false };
+	});
+	const running = mode.handleBashCommand("example");
+	try {
+		const append = await started.promise;
+		assert.isDefined(append);
+		append("ready\n");
+		for (const { word, chunk } of [
+			{ word: "ready", chunk: "more" },
+			{ word: "example", chunk: "done" },
+		]) {
+			ui.renderNow();
+			const { column, row } = findWord(screen(), word);
+			terminal.sendInput(`\x1b[<0;${column};${row}M`);
+			terminal.sendInput(`\x1b[<0;${column + word.length - 1};${row}m`);
+			expect(ui.hasActiveSelection()).toBe(true);
+			append(`${chunk}\n`);
+			ui.renderNow();
+			expect(screen()).toContain(chunk);
+			expect(await ui.copyActiveSelectionToClipboard()).toBe(true);
+			expect(copySelection).toHaveBeenLastCalledWith(word);
+		}
+	} finally {
+		finish.resolve();
+		await running;
+	}
+});
+
+function findWord(screen: string, word: string) {
+	const lines = screen.split("\n");
+	const row = lines.findIndex((line) => line.includes(word));
+	expect(row).toBeGreaterThanOrEqual(0);
+	return { column: lines[row].indexOf(word) + 1, row: row + 1 };
 }
 
 it("rebuildChatFromMessages_delayedUser_showsOnlyTheFinalPrompt", () => checkDelayedPrompt("User"));
