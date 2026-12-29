@@ -327,6 +327,20 @@ for (const scenario of ["repeatedColdPrompts", "resetBetweenColdPrompts"]) {
 }
 
 for (const timing of ["pending", "painted"]) {
+	it(`pagedDocument_${timing}NextThenPreviousPrompt_startsAtClampedTail`, () => {
+		const { document } = transcript([["prompt A", "b", "prompt B", "c", "prompt C"]]);
+		const view = new ScrollView(document);
+		const top = () => renderLayoutFrame(view, 16, 3, () => {}).lines[0].trimEnd();
+		assert.equal(top(), "prompt A");
+		view.scrollTo(2);
+		assert.equal(top(), "prompt B");
+		view.scrollToMatchingPageRow(1, /prompt/);
+		if (timing === "painted") assert.equal(top(), "prompt B");
+		view.scrollToMatchingPageRow(-1, /prompt/);
+		assert.equal(top(), "prompt A");
+		assert.equal(view.scrollTop, 0);
+	});
+
 	for (const { move, direction, expected } of [
 		{ move: "Absolute", direction: -1, expected: "prompt 2" },
 		{ move: "Absolute", direction: 1, expected: "prompt 4" },
@@ -828,8 +842,9 @@ it("pagedDocument_nonpagedLayoutProtocol_doesNotRequirePageSupport", () => {
 function selectionTranscript(
 	groups = Array.from({ length: 4 }, (_, i) => [`page ${i}`, `middle ${i}`, `end ${i}`]),
 	width = 20,
+	estimate = 4,
 ) {
-	const pages = transcript(groups, true, 4);
+	const pages = transcript(groups, true, estimate);
 	const terminal = new VirtualTerminal(width, 3);
 	let copied = "";
 	const tui = new TuiAltScreen(terminal, false, undefined, {
@@ -1408,6 +1423,72 @@ for (const source of ["Stack", "Table"] as const) {
 		for (const drag of ["forward", "reverse"] as const) {
 			it(`pagedDocument_${drag}${source}DragAcrossColumnsWhile${state}_keepsSelectedPartsOnReflow`, () => {
 				return assertAdjacentColumns(source, state, drag);
+			});
+		}
+	}
+}
+
+async function assertStackBoundarySelection(
+	outside: "Before" | "After",
+	state: "Mounted" | "Evicted",
+	drag: "forward" | "reverse",
+) {
+	const { tui, terminal, view, body, copied } = selectionTranscript(reflowGroups, 9);
+	tui.flash = () => {};
+	const page = new ScrollPage(2, horizontalPair);
+	const entering = outside === "Before";
+	if (entering) body.children.unshift(new Text("before", 0, 0), page);
+	else body.children.unshift(page, new Text("after", 0, 0));
+	const [start, end] = entering ? ["1;1", "9;2"] : ["9;1", "5;3"];
+	const [from, to] = drag === "forward" ? [start, end] : [end, start];
+	const highlighted = () => tui.getScreenLines().map((line) => highlightedSpans(line).join("").trimEnd());
+	const assertNarrow = async () => {
+		assert.deepEqual(highlighted(), entering ? ["before", "alpha   X", ""] : ["X", "beta", "after"]);
+		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.equal(copied(), entering ? "before\nalpha   X" : "X\nbeta\nafter");
+	};
+	tui.start();
+	try {
+		tui.renderNow();
+		view.scrollToStart();
+		tui.renderNow();
+		terminal.sendInput(`\x1b[<0;${from}M`);
+		terminal.sendInput(`\x1b[<32;${to}M`);
+		terminal.sendInput(`\x1b[<0;${to}m`);
+		tui.renderNow();
+		await assertNarrow();
+		if (state === "Evicted") {
+			view.scrollToEnd();
+			tui.renderNow();
+		}
+		assert.equal(page.isMounted, state === "Mounted");
+		terminal.resize(21, 3);
+		tui.renderNow();
+		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+		assert.match(copied(), entering ? /^before\nalpha\s*X$/ : /^X\s*beta\nafter$/);
+		assert.equal(page.isMounted, state === "Mounted");
+		if (state === "Evicted") {
+			view.scrollToStart();
+			tui.renderNow();
+		}
+		const lines = highlighted();
+		assert.match(stripTerminalSequences(tui.getScreenLines()[entering ? 1 : 0]), /^alpha beta +X$/);
+		assert.match(lines[entering ? 1 : 0], entering ? /^alpha *X$/ : /^beta *X$/);
+		assert.equal(lines[entering ? 0 : 1], entering ? "before" : "after");
+		assert.equal(lines[2], "");
+		terminal.resize(9, 3);
+		tui.renderNow();
+		await assertNarrow();
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+}
+
+for (const outside of ["Before", "After"] as const) {
+	for (const state of ["Mounted", "Evicted"] as const) {
+		for (const drag of ["forward", "reverse"] as const) {
+			it(`pagedDocument_${drag}DragAcrossRow${outside}StackWhile${state}_keepsSelectedPartsOnReflow`, () => {
+				return assertStackBoundarySelection(outside, state, drag);
 			});
 		}
 	}
@@ -2201,23 +2282,36 @@ for (const edge of ["top", "bottom"]) {
 	});
 }
 
-it("pagedDocument_edgeDrag_extendsToTheNewlyDisplayedRowExactlyOnce", async (t) => {
-	t.mock.timers.enable({ apis: ["setInterval"] });
-	const { tui, terminal, view, copied } = selectionTranscript();
-	tui.start();
-	try {
-		tui.renderNow();
-		terminal.sendInput("\x1b[<0;6;1M");
-		terminal.sendInput("\x1b[<32;1;1M");
-		t.mock.timers.tick(50);
-		tui.renderNow();
-		assert.equal(view.scrollTop, 9);
-		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
-		assert.equal(copied(), "end 2\npage 3");
-	} finally {
-		tui.stop({ preserveScreen: true });
-	}
-});
+for (const { scenario, estimate, before, after } of [
+	{ scenario: "edgeDrag", estimate: 4, before: 11, after: 9 },
+	{ scenario: "edgeDragWithUnderestimate", estimate: 2, before: 7, after: 7 },
+]) {
+	it(`pagedDocument_${scenario}_extendsToTheNewlyDisplayedRowExactlyOnce`, async (t) => {
+		t.mock.timers.enable({ apis: ["setInterval"] });
+		const { tui, terminal, view, copied } = selectionTranscript(undefined, 20, estimate);
+		tui.flash = () => {};
+		tui.start();
+		try {
+			tui.renderNow();
+			assert.equal(view.scrollTop, before);
+			assert.match(tui.getScreenLines()[0], /page 3/);
+			terminal.sendInput("\x1b[<0;6;1M");
+			terminal.sendInput("\x1b[<32;1;1M");
+			t.mock.timers.tick(50);
+			tui.renderNow();
+			assert.equal(view.scrollTop, after);
+			assert.match(stripTerminalSequences(tui.getScreenLines()[0]), /^end 2/);
+			assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+			assert.equal(copied(), "end 2\npage 3");
+			terminal.sendInput("\x1b[<0;1;1m");
+			tui.renderNow();
+			assert.equal(await tui.copyActiveSelectionToClipboard(), true);
+			assert.equal(copied(), "end 2\npage 3");
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+}
 
 it("pagedDocument_resetBeforeRender_makesStaleSelectionAndRowReadsEmpty", async () => {
 	const { tui, terminal, document } = selectionTranscript();
@@ -2643,7 +2737,7 @@ function privateDelegate(activeHost: () => PrivateHost, output: PrivateOutput) {
 	};
 }
 
-function assertDisabledDelegateGetter(host: PrivateHost) {
+function assertDisabledDelegateGetter(host: PrivateHost, view: "ordinary" | "paged") {
 	const { tui, terminal, body } = selectionTranscript([]);
 	const input = new Input();
 	host.addChild(input);
@@ -2655,7 +2749,8 @@ function assertDisabledDelegateGetter(host: PrivateHost) {
 			return undefined;
 		},
 	};
-	body.addChild(new ScrollPage(1, () => new VStack([delegate])));
+	if (view === "ordinary") tui.setLayoutRoot(new ScrollView(delegate));
+	else body.addChild(new ScrollPage(1, () => new VStack([delegate])));
 	tui.start();
 	try {
 		tui.renderNow();
@@ -2685,6 +2780,7 @@ function assertHiddenControl(
 		| "switchedHost",
 	createHost: () => PrivateHost = () => new Box(0, 0),
 	output: PrivateOutput = "direct",
+	renderMode: "fresh" | "cached" | "candidates" = "fresh",
 ) {
 	const { tui, terminal, body } = selectionTranscript([]);
 	const events: string[] = [];
@@ -2706,6 +2802,29 @@ function assertHiddenControl(
 	if (host === "privateChild") firstHost.addChild(end);
 	let activeHost = firstHost;
 	const delegate = privateDelegate(() => activeHost, output);
+	const candidate = renderMode === "candidates" ? createHost() : undefined;
+	const replacement = candidate ? { ...control, render: () => ["replacement"] } : { ...control };
+	let cacheHits = 0;
+	if (candidate) {
+		candidate.addChild(replacement);
+		delegate.render = (width) => {
+			const next = candidate.render(width);
+			const original = firstHost.render(width);
+			return activeHost === candidate ? next : original;
+		};
+	} else if (renderMode === "cached") {
+		const { render, invalidate } = delegate;
+		let cached: readonly string[] | undefined;
+		delegate.render = (width) => {
+			if (cached) cacheHits++;
+			cached ??= render(width);
+			return cached;
+		};
+		delegate.invalidate = () => {
+			cached = undefined;
+			invalidate();
+		};
+	}
 	const page = new ScrollPage(2, () => {
 		if (host === "stack") return new VStack([{ component: control, visible: () => isVisible }, end]);
 		const content = host === "styled" ? new StyledWrapper() : new Container();
@@ -2719,18 +2838,28 @@ function assertHiddenControl(
 	tui.start();
 	try {
 		tui.renderNow();
+		if (candidate) assert.match(tui.getScreenLines()[0], /control/);
 		terminal.sendInput("\x1b[<0;1;1M");
+		const hitsBeforePaint = cacheHits;
 		tui.renderNow();
 		terminal.sendInput("a");
 		assert.equal(tui.getFocusedComponent(), control);
+		const beforeSwitch = ["press", "a"];
+		if (renderMode === "cached") {
+			assert.ok(cacheHits > hitsBeforePaint);
+			terminal.sendInput("\x1b[<32;3;2M");
+			beforeSwitch.push("drag");
+			assert.deepEqual(events, beforeSwitch);
+		}
 		isVisible = false;
 		if (host === "private") page.mount().removeChild(delegate);
 		if (host === "privateChild") firstHost.removeChild(control);
 		let visibleControl = control;
 		if (host === "switchedHost") {
-			visibleControl = { ...control };
-			activeHost = createHost();
-			activeHost.addChild(visibleControl);
+			visibleControl = replacement;
+			activeHost = candidate ?? createHost();
+			if (!candidate) activeHost.addChild(visibleControl);
+			if (renderMode === "cached") delegate.invalidate();
 			if (output === "copied") activeHost.render(terminal.columns);
 		}
 		if (isOrdinary) body.children.splice(0, 1, control, end);
@@ -2740,13 +2869,13 @@ function assertHiddenControl(
 			tui.addChild(end);
 		}
 		tui.renderNow();
-		assert.match(tui.getScreenLines()[0], host === "switchedHost" ? /control/ : /end/);
+		assert.match(tui.getScreenLines()[0], candidate ? /replacement/ : host === "switchedHost" ? /control/ : /end/);
 		assert.equal(page.isMounted, !isOrdinary);
 		terminal.sendInput("b");
 		terminal.sendInput("\x1b[<32;2;2M");
 		terminal.sendInput("\x1b[<0;2;2m");
 		assert.equal(tui.getFocusedComponent(), null);
-		assert.deepEqual(events, ["press", "a"]);
+		assert.deepEqual(events, beforeSwitch);
 		isVisible = true;
 		if (host === "private") page.mount().children.unshift(delegate);
 		if (host === "privateChild") firstHost.children.unshift(control);
@@ -2757,7 +2886,7 @@ function assertHiddenControl(
 		assert.equal(tui.getFocusedComponent(), visibleControl);
 		terminal.sendInput("\x1b[<32;2;2M");
 		terminal.sendInput("\x1b[<0;2;2m");
-		assert.deepEqual(events, ["press", "a", "press", "c", "drag", "release"]);
+		assert.deepEqual(events, [...beforeSwitch, "press", "c", "drag", "release"]);
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
@@ -2792,8 +2921,16 @@ for (const { name, create } of [
 		assertNestedInput({ host: create(), output: "direct" }, "disabledGetter", "removeChild");
 	});
 
+	it(`container_disabledPrivate${name}DelegateGetter_deliversKeysToSurvivingInput`, () => {
+		assertDisabledDelegateGetter(create(), "ordinary");
+	});
+
 	it(`pagedDocument_disabledPrivate${name}DelegateGetter_deliversKeysToSurvivingInput`, () => {
-		assertDisabledDelegateGetter(create());
+		assertDisabledDelegateGetter(create(), "paged");
+	});
+
+	it(`pagedDocument_twoPrivate${name}Candidates_tracksReturnedArrayInsteadOfLastRender`, () => {
+		assertHiddenControl("switchedHost", create, "direct", "candidates");
 	});
 
 	for (const output of ["direct", "copied", "restyled"] as const) {
@@ -2805,6 +2942,12 @@ for (const { name, create } of [
 		it(`pagedDocument_${scenario}ReplacedWithIdenticalOutput_dropsFocusAndCapture`, () => {
 			assertHiddenControl("switchedHost", create, output);
 		});
+
+		if (output !== "direct") {
+			it(`pagedDocument_${scenario}CacheHit_keepsFocusAndCaptureUntilReplacement`, () => {
+				assertHiddenControl("switchedHost", create, output, "cached");
+			});
+		}
 	}
 }
 
