@@ -132,7 +132,7 @@ export function forwardMouseResult(
 	if (kind === "getter") {
 		focusFallback = {
 			host: new WeakRef(component),
-			childHost: childHost && !renderedHosts.has(component) ? new WeakRef(childHost) : undefined,
+			childHost: childHost && !getRenderedHost(component) ? new WeakRef(childHost) : undefined,
 			target: new WeakRef(target),
 			next: result.focusFallback,
 		};
@@ -1224,12 +1224,12 @@ export function renderChildLines(
 }
 
 const outputHosts = new WeakMap<readonly string[], WeakRef<Component>>();
-const renderedHosts = new WeakMap<Component, WeakRef<Component>>();
+const renderedHosts = new WeakMap<Component, { host: WeakRef<Component>; lines: WeakRef<readonly string[]> }>();
 let currentRenderHost: WeakRef<Component> | undefined;
 
 export function recordHostOutput<Lines extends readonly string[]>(host: Component, lines: Lines): Lines {
 	let owner = outputHosts.get(lines);
-	if (!owner) {
+	if (owner?.deref() !== host) {
 		owner = new WeakRef(host);
 		outputHosts.set(lines, owner);
 	}
@@ -1242,9 +1242,11 @@ export function renderComponent(component: Component, width: number): readonly s
 	currentRenderHost = undefined;
 	try {
 		const lines = component.render(width);
-		const host = currentRenderHost ?? outputHosts.get(lines);
-		if (host && host.deref() !== component) renderedHosts.set(component, host);
-		else renderedHosts.delete(component);
+		const host = outputHosts.get(lines) ?? currentRenderHost;
+		const previous = renderedHosts.get(component);
+		if (previous && previous.lines.deref() === lines && (!host || previous.host === host)) return lines;
+		if (host && host.deref() !== component) renderedHosts.set(component, { host, lines: new WeakRef(lines) });
+		else if (previous) renderedHosts.delete(component);
 		return lines;
 	} finally {
 		currentRenderHost = outerHost;
@@ -1252,7 +1254,7 @@ export function renderComponent(component: Component, width: number): readonly s
 }
 
 export function getRenderedHost(component: Component): Component | undefined {
-	return renderedHosts.get(component)?.deref();
+	return renderedHosts.get(component)?.host.deref();
 }
 
 /** Render one child into an entry, returning `previous` when its output is the same object as then. */
