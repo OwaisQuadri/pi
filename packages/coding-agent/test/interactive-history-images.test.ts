@@ -595,7 +595,8 @@ for (const display of ["inline", "fallback"]) {
 		ui.start();
 		onTestFinished(() => ui.stop({ preserveScreen: true }));
 		const screen = () => stripTerminalSequences(ui.getScreenLines().join("\n"));
-		const { error, read, content } = imageFixture();
+		const { error, read, content, broken, image } = imageFixture();
+		content.push(broken, image);
 		if (kind === "custom") {
 			sessionManager.appendCustomMessageEntry("pictures", content, true);
 		} else {
@@ -626,13 +627,15 @@ for (const display of ["inline", "fallback"]) {
 		expect(screen()).toContain("request 0");
 		const transmissions = ui.getScreenLines().filter((line) => line.includes("\x1b_Ga=T"));
 		if (display === "inline") {
-			expect(transmissions).toHaveLength(1);
-			expect(transmissions[0]).toContain(PNG);
-			expect(transmissions[0]).toContain(",c=4,");
+			expect(transmissions).toHaveLength(2);
+			for (const line of transmissions) {
+				expect(line).toContain(PNG);
+				expect(line).toContain(",c=4,");
+			}
 			expect(screen()).not.toContain("[Image: [image/png] 1x1]");
 		} else {
 			expect(transmissions).toHaveLength(0);
-			expect(screen().match(/\[Image: \[image\/png\] 1x1\]/g)).toHaveLength(1);
+			expect(screen().match(/\[Image: \[image\/png\] 1x1\]/g)).toHaveLength(2);
 		}
 		expect(read).toHaveBeenCalledOnce();
 
