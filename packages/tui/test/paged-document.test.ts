@@ -1291,44 +1291,62 @@ function horizontalPair(gap = 0) {
 	);
 }
 
-async function assertNarrowedSelection(source: "stack" | "table", state: "mounted" | "evicted") {
-	const table = source === "table";
-	const { tui, terminal, view, body, copied } = selectionTranscript(reflowGroups, table ? 20 : 21);
+const narrowedSelections = {
+	stack: { row: 1, start: 1, end: 10, width: 9, line: "alpha   X", create: horizontalPair },
+	table: {
+		row: 4,
+		start: 3,
+		end: 12,
+		width: 14,
+		line: "│ alpha │ XY │",
+		create: () => new VStack([createWrappedTwoColumnTable()]),
+	},
+	quote: { row: 1, start: 3, end: 13, width: 7, line: "│ abcde", create: () => new VStack([wrappedQuote.create()]) },
+};
+
+async function assertNarrowedSelection(
+	source: keyof typeof narrowedSelections,
+	state: "mounted" | "evicted",
+	from = narrowedSelections[source].start,
+) {
+	const { row, end, width, line, create } = narrowedSelections[source];
+	const { tui, terminal, view, body, copied } = selectionTranscript(reflowGroups, source === "stack" ? 21 : 20);
 	tui.flash = () => {};
-	const row = table ? 4 : 1;
-	const height = table ? 5 : 3;
-	if (table) terminal.resize(20, height);
-	const page = new ScrollPage(height, () => (table ? new VStack([createWrappedTwoColumnTable()]) : horizontalPair()));
+	const height = Math.max(3, row + 1);
+	if (height > 3) terminal.resize(20, height);
+	const page = new ScrollPage(height, create);
+	const [first, second] = source === "quote" ? ["abcde", "fghij"] : ["alpha", "beta"];
+	const wide = `${first} ${second}`;
 	body.children.unshift(page);
 	tui.start();
 	try {
 		tui.renderNow();
 		view.scrollToStart();
 		tui.renderNow();
-		terminal.sendInput(`\x1b[<0;${table ? 3 : 1};${row}M`);
-		terminal.sendInput(`\x1b[<0;${table ? 12 : 10};${row}m`);
+		terminal.sendInput(`\x1b[<0;${from};${row}M`);
+		terminal.sendInput(`\x1b[<0;${end};${row}m`);
 		tui.renderNow();
-		assertHighlight(tui.getScreenLines()[row - 1], "alpha beta");
+		assertHighlight(tui.getScreenLines()[row - 1], wide);
 		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
-		assert.equal(copied(), "alpha beta");
+		assert.equal(copied(), wide);
 		if (state === "evicted") {
 			view.scrollToEnd();
 			tui.renderNow();
 		}
 		assert.equal(page.isMounted, state === "mounted");
-		terminal.resize(table ? 14 : 9, height);
+		terminal.resize(width, height);
 		tui.renderNow();
 		assert.equal(await tui.copyActiveSelectionToClipboard(), true);
-		assert.equal(copied(), "alpha\nbeta");
+		assert.equal(copied(), `${first}\n${second}`);
 		assert.equal(page.isMounted, state === "mounted");
 		if (state === "evicted") {
 			view.scrollToStart();
 			tui.renderNow();
 		}
 		const lines = tui.getScreenLines();
-		assert.equal(stripTerminalSequences(lines[row - 1]), table ? "│ alpha │ XY │" : "alpha   X");
-		assertHighlight(lines[row - 1], "alpha");
-		assertHighlight(lines[row], "beta");
+		assert.equal(stripTerminalSequences(lines[row - 1]), line);
+		assertHighlight(lines[row - 1], first);
+		assertHighlight(lines[row], second);
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
@@ -1348,6 +1366,22 @@ it("pagedDocument_narrowedTableCell_excludesSeparatorsAndNeighbor", () => {
 
 it("pagedDocument_tableCellNarrowedWhileEvicted_excludesSeparatorsAndNeighbor", () => {
 	return assertNarrowedSelection("table", "evicted");
+});
+
+it("pagedDocument_narrowedTableFromLeadingSpace_excludesSeparatorsAndNeighbor", () => {
+	return assertNarrowedSelection("table", "mounted", 2);
+});
+
+it("pagedDocument_evictedTableFromLeadingSpace_excludesSeparatorsAndNeighbor", () => {
+	return assertNarrowedSelection("table", "evicted", 2);
+});
+
+it("pagedDocument_narrowedQuote_excludesContinuationBorder", () => {
+	return assertNarrowedSelection("quote", "mounted");
+});
+
+it("pagedDocument_quoteNarrowedWhileEvicted_excludesContinuationBorder", () => {
+	return assertNarrowedSelection("quote", "evicted");
 });
 
 async function assertHorizontalPadding(
@@ -2241,20 +2275,23 @@ for (const scenario of ["evictedControlInOrdinaryView", "evictedControlInOverlay
 }
 
 function assertNestedInput(
-	view: "ordinary" | "paged",
+	view: "ordinary" | "paged" | "private",
 	handler: "unset" | "getter" | "disabledGetter" | "method",
 	scenario: "none" | "keepChild" | "removeChild" | "pageDown" | "release" = "none",
+	capture: "child" | "neither" = "child",
 ) {
 	const { tui, terminal, body, view: scroll } = selectionTranscript([]);
 	const received: string[] = [];
-	class CapturingInput extends Input {
-		capturesViewportInput = true;
-		wantsKeyRelease = true;
+	const isPageDown = scenario === "pageDown";
+	const isCapturing = capture === "child";
+	class RecordingInput extends Input {
+		capturesViewportInput = isCapturing;
+		wantsKeyRelease = isCapturing;
 		override handleInput(key: string) {
 			received.push(key);
 		}
 	}
-	const input = scenario === "pageDown" || scenario === "release" ? new CapturingInput() : new Input();
+	const input = isPageDown || scenario === "release" ? new RecordingInput() : new Input();
 	let reads = 0;
 	class UnsetParent extends Container {
 		handleInput?: Component["handleInput"];
@@ -2278,22 +2315,28 @@ function assertNestedInput(
 		method: DelegatingParent,
 	}[handler];
 	const parent = new Parent();
-	parent.addChild(input);
+	const box = view === "private" ? new Box(0, 0) : undefined;
+	if (box) parent.addChild(privateBoxDelegate(() => box));
+	const inputHost = box ?? parent;
+	inputHost.addChild(input);
 	if (scenario === "removeChild") parent.addChild(new Text("sibling", 0, 0));
-	if (scenario === "pageDown") parent.addChild(new Text("one\ntwo\nthree\nfour", 0, 0));
+	if (isPageDown) parent.addChild(new Text("one\ntwo\nthree\nfour", 0, 0));
 	const viewport = view === "ordinary" ? new ScrollView(parent) : scroll;
 	if (view === "ordinary") tui.setLayoutRoot(viewport);
 	else body.addChild(new ScrollPage(1, () => parent));
 	tui.start();
 	try {
 		tui.renderNow();
-		if (scenario === "pageDown") {
+		if (isPageDown) {
 			viewport.scrollToStart();
 			tui.renderNow();
 		}
 		terminal.sendInput("\x1b[<0;3;1M");
 		terminal.sendInput("\x1b[<0;3;1m");
-		if (scenario === "keepChild" || scenario === "removeChild") {
+		if (box && scenario === "removeChild") {
+			assert.equal(tui.getFocusedComponent(), parent);
+			box.removeChild(input);
+		} else if (scenario === "keepChild" || scenario === "removeChild") {
 			assert.ok(tui.getFocusedComponent());
 			terminal.sendInput("\x1b[102;6u");
 			tui.renderNow();
@@ -2303,13 +2346,13 @@ function assertNestedInput(
 			assert.equal(tui.hasOverlay(), false);
 		}
 		assert.equal(reads, 0);
-		if (scenario === "pageDown" || scenario === "release") {
-			const key = scenario === "pageDown" ? "\x1b[6~" : "\x1b[97;1:3u";
+		if (isPageDown || scenario === "release") {
+			const key = isPageDown ? "\x1b[6~" : "\x1b[97;1:3u";
 			terminal.sendInput(key);
-			assert.deepEqual(received, [key]);
-			assert.equal(reads, 1);
-			assert.equal(tui.getFocusedComponent(), input);
-			assert.equal(viewport.scrollTop, 0);
+			assert.deepEqual(received, isCapturing ? [key] : []);
+			assert.equal(reads, isCapturing ? 1 : 0);
+			assert.equal(tui.getFocusedComponent(), isCapturing ? input : parent);
+			assert.equal(viewport.scrollTop, isPageDown && !isCapturing ? 1 : 0);
 			return;
 		}
 		terminal.sendInput("a");
@@ -2319,6 +2362,7 @@ function assertNestedInput(
 		}
 		assert.equal(input.getValue(), handler === "unset" || handler === "disabledGetter" ? "a" : "A");
 		assert.equal(reads, handler === "getter" || handler === "disabledGetter" ? 1 : 0);
+		if (view === "private") assert.equal(tui.getFocusedComponent(), input);
 		if (handler !== "disabledGetter") assert.equal(tui.getFocusedComponent(), handler === "unset" ? input : parent);
 	} finally {
 		tui.stop({ preserveScreen: true });
@@ -2368,6 +2412,14 @@ it("pagedDocument_disabledParentGetter_deliversFirstKeyReleaseToOptedInChild", (
 	assertNestedInput("paged", "disabledGetter", "release");
 });
 
+it("pagedDocument_uncapturedPageDown_scrollsWithoutReadingParentGetter", () => {
+	assertNestedInput("paged", "getter", "pageDown", "neither");
+});
+
+it("pagedDocument_unrequestedKeyRelease_skipsParentGetter", () => {
+	assertNestedInput("paged", "getter", "release", "neither");
+});
+
 it("pagedDocument_parentHandlerGetter_readsOnlyOnKeyDelivery", () => {
 	assertNestedInput("paged", "getter");
 });
@@ -2385,13 +2437,21 @@ class StyledWrapper extends Container {
 	}
 }
 
-function privateBoxDelegate(box: Box) {
+function privateBoxDelegate(activeBox: () => Box) {
 	return {
-		render: (width: number) => box.render(width),
-		invalidate: () => box.invalidate(),
-		handleMouse: (event: TuiMouseEvent) => box.handleMouse(event),
+		render: (width: number) => activeBox().render(width),
+		invalidate: () => activeBox().invalidate(),
+		handleMouse: (event: TuiMouseEvent) => activeBox().handleMouse(event),
 	};
 }
+
+it("pagedDocument_disabledGetterAbovePrivateDelegate_deliversKeyToNestedInput", () => {
+	assertNestedInput("private", "disabledGetter");
+});
+
+it("pagedDocument_privateInputRemovedBeforeParentFallback_rejectsKey", () => {
+	assertNestedInput("private", "disabledGetter", "removeChild");
+});
 
 it("pagedDocument_disabledPrivateDelegateGetter_deliversKeysToSurvivingInput", () => {
 	const { tui, terminal, body } = selectionTranscript([]);
@@ -2400,7 +2460,7 @@ it("pagedDocument_disabledPrivateDelegateGetter_deliversKeysToSurvivingInput", (
 	box.addChild(input);
 	let reads = 0;
 	const delegate = {
-		...privateBoxDelegate(box),
+		...privateBoxDelegate(() => box),
 		get handleInput() {
 			reads++;
 			return undefined;
@@ -2424,11 +2484,20 @@ it("pagedDocument_disabledPrivateDelegateGetter_deliversKeysToSurvivingInput", (
 });
 
 function assertHiddenControl(
-	host: "stack" | "container" | "styled" | "ordinary" | "ordinaryGroup" | "implicit" | "private" | "privateChild",
+	host:
+		| "stack"
+		| "container"
+		| "styled"
+		| "ordinary"
+		| "ordinaryGroup"
+		| "implicit"
+		| "private"
+		| "privateChild"
+		| "switchedBox",
 ) {
 	const { tui, terminal, body } = selectionTranscript([]);
 	const events: string[] = [];
-	const isPrivate = host === "private" || host === "privateChild";
+	const isPrivate = host === "private" || host === "privateChild" || host === "switchedBox";
 	let isVisible = true;
 	const control = {
 		render: () => (isVisible || host === "stack" || isPrivate ? ["control"] : []),
@@ -2443,7 +2512,8 @@ function assertHiddenControl(
 	const box = new Box(0, 0);
 	box.addChild(control);
 	if (host === "privateChild") box.addChild(end);
-	const delegate = privateBoxDelegate(box);
+	let activeBox = box;
+	const delegate = privateBoxDelegate(() => activeBox);
 	const page = new ScrollPage(2, () => {
 		if (host === "stack") return new VStack([{ component: control, visible: () => isVisible }, end]);
 		const content = host === "styled" ? new StyledWrapper() : new Container();
@@ -2464,6 +2534,12 @@ function assertHiddenControl(
 		isVisible = false;
 		if (host === "private") page.mount().removeChild(delegate);
 		if (host === "privateChild") box.removeChild(control);
+		let visibleControl = control;
+		if (host === "switchedBox") {
+			visibleControl = { ...control };
+			activeBox = new Box(0, 0);
+			activeBox.addChild(visibleControl);
+		}
 		if (isOrdinary) body.children.splice(0, 1, control, end);
 		if (host === "implicit") {
 			tui.setLayoutRoot(undefined);
@@ -2471,7 +2547,7 @@ function assertHiddenControl(
 			tui.addChild(end);
 		}
 		tui.renderNow();
-		assert.match(tui.getScreenLines()[0], /end/);
+		assert.match(tui.getScreenLines()[0], host === "switchedBox" ? /control/ : /end/);
 		assert.equal(page.isMounted, !isOrdinary);
 		terminal.sendInput("b");
 		terminal.sendInput("\x1b[<32;2;2M");
@@ -2485,6 +2561,7 @@ function assertHiddenControl(
 		terminal.sendInput("\x1b[<0;1;1M");
 		tui.renderNow();
 		terminal.sendInput("c");
+		assert.equal(tui.getFocusedComponent(), visibleControl);
 		terminal.sendInput("\x1b[<32;2;2M");
 		terminal.sendInput("\x1b[<0;2;2m");
 		assert.deepEqual(events, ["press", "a", "press", "c", "drag", "release"]);
@@ -2511,6 +2588,10 @@ it("pagedDocument_privateHostRemoved_rejectsKeysAndCapturedMouseUntilRestored", 
 
 it("pagedDocument_childRemovedFromVisiblePrivateHost_rejectsKeysAndCapturedMouseUntilRestored", () => {
 	assertHiddenControl("privateChild");
+});
+
+it("pagedDocument_privateBoxReplacedWithIdenticalOutput_dropsFocusAndCapture", () => {
+	assertHiddenControl("switchedBox");
 });
 
 it("pagedDocument_controlBecomesZeroHeightOrdinaryRow_rejectsKeysAndCapturedMouseUntilVisibleAgain", () => {
@@ -3043,6 +3124,52 @@ it("pagedDocument_remountedBeforePaint_rejectsClickOnBothControls", () => {
 
 it("pagedDocument_sameRootRemountedBeforePaint_rejectsClickUntilPaint", () => {
 	assertPressAfterUnmount("sameRoot");
+});
+
+async function assertStaleDrag(change: "ordinary" | "remount" | "extension") {
+	const { body, terminal, tui, copied } = selectionTranscript([]);
+	const events: string[] = [];
+	const first = new MouseRegion(new Text("first", 0, 0), (event) => {
+		events.push(event.type);
+		return { handled: true };
+	});
+	const root = new VStack([first]);
+	const page = new ScrollPage(1, () => root);
+	const row = change === "extension" ? 2 : 1;
+	if (change === "extension") body.addChild(new Text("start", 0, 0));
+	body.addChild(page);
+	tui.start();
+	try {
+		tui.renderNow();
+		assert.match(tui.getScreenLines()[row - 1], /first/);
+		if (change === "extension") terminal.sendInput("\x1b[<0;1;1M");
+		page.unmount();
+		if (change === "remount") page.mount();
+		else body.children[row - 1] = new Text("other", 0, 0);
+		if (change === "extension") terminal.sendInput(`\x1b[<32;5;${row}M`);
+		else terminal.sendInput("\x1b[<0;1;1M");
+		terminal.sendInput(`\x1b[<0;5;${row}m`);
+		assert.deepEqual(events, []);
+		tui.renderNow();
+		assert.match(tui.getScreenLines()[row - 1], change === "remount" ? /first/ : /other/);
+		assert.ok(tui.getScreenLines().every((line) => !line.includes("\x1b[7m")));
+		assert.equal(await tui.copyActiveSelectionToClipboard(), false);
+		assert.equal(copied(), "");
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+}
+
+it("pagedDocument_dragAfterUnmount_doesNotSelectOrdinaryReplacement", () => {
+	return assertStaleDrag("ordinary");
+});
+
+it("pagedDocument_dragAfterSameRootRemount_rejectsDispatchAndSelection", () => {
+	return assertStaleDrag("remount");
+});
+
+it("pagedDocument_dragIntoReleasedPage_doesNotExtendToReplacement", () => {
+	return assertStaleDrag("extension");
 });
 
 it("pagedDocument_scrollBeforePaint_keepsTheDisplayedButtonAndWordAvailable", async () => {
